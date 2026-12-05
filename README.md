@@ -3,6 +3,7 @@
 - `index.html` : galerie
 - `audio/ambiances.html` : mélangeur d'ambiances sonores (pluie, océan, feu…), sons synthétisés en direct
 - `jeux/` : un fichier autonome par jeu — billes, tranche, bulles, sable, mandala, dominos, lavage, gelée, marbre
+- `outils/proxmox-panel.py` : panel Proxmox en lecture seule (sur-provisionnement CPU/RAM/disque), voir l’en-tête du fichier
 
 Ouvrir `index.html` dans un navigateur suffit, aucun build.
 
