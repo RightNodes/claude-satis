@@ -42,7 +42,7 @@ fn cle(st: &Value) -> String {
     if n(st, "shared") > 0.0 { s(st, "storage") } else { s(st, "id") }.to_string()
 }
 fn somme(gs: &[&Value], k: &str, actifs: bool) -> f64 {
-    gs.iter().filter(|g| !actifs || s(g, "status") == "running").map(|g| n(g, k)).sum()
+    gs.iter().filter(|g| !actifs || s(g, "status") == "running").map(|g| n(g, k)).fold(0.0, |a, x| a + x) // sum() d'une liste vide donne -0
 }
 
 fn collecter(api: &dyn Fn(&str) -> Result<Value, String>) -> Result<String, String> {
@@ -59,24 +59,35 @@ fn collecter(api: &dyn Fn(&str) -> Result<Value, String>) -> Result<String, Stri
     Ok(rendre(res, &contenus))
 }
 
+// v = [threads, vCPU actives, vCPU toutes, RAM physique, RAM actives, RAM toutes]
+fn ligne_over(nom: &str, v: [f64; 6], classe: &str) -> String {
+    let [cpu, cr, ct, mem, mr, mt] = v;
+    format!(
+        "<tr{classe}><td>{nom}</td><td>{cr} / {ct} sur {cpu}</td>{}{}<td>{:+}</td>\
+         <td>{} / {} sur {}</td>{}{}<td>{:+.0} Gio</td></tr>",
+        cellule(cr, cpu, SEUIL_CPU), cellule(ct, cpu, SEUIL_CPU), ct - cpu,
+        gib(mr), gib(mt), gib(mem), cellule(mr, mem, SEUIL_MEM), cellule(mt, mem, SEUIL_MEM), (mt - mem) / GIB)
+}
+
 fn rendre(res: &[Value], contenus: &Contenus) -> String {
     let invites: Vec<&Value> = res.iter()
         .filter(|g| matches!(s(g, "type"), "qemu" | "lxc") && n(g, "template") == 0.0).collect();
     let mut noeuds: Vec<&Value> = res.iter().filter(|r| s(r, "type") == "node").collect();
     noeuds.sort_by_key(|r| s(r, "node"));
-    let mut lignes_n = String::new();
+    let (mut lignes_base, mut lignes_over, mut tot) = (String::new(), String::new(), [0.0; 6]);
     for nd in noeuds {
         let gs: Vec<&Value> = invites.iter().copied().filter(|g| s(g, "node") == s(nd, "node")).collect();
         let actifs = gs.iter().filter(|g| s(g, "status") == "running").count();
         let (cpu, mem) = (n(nd, "maxcpu"), n(nd, "maxmem"));
-        let (cr, ct, mr, mt) = (somme(&gs, "maxcpu", true), somme(&gs, "maxcpu", false), somme(&gs, "maxmem", true), somme(&gs, "maxmem", false));
-        lignes_n += &format!(
-            "<tr><td>{}</td><td>{}</td><td>{actifs}/{}</td><td>{cr} / {ct} sur {cpu}</td>{}{}<td>{:.0}%</td>\
-             <td>{} / {} sur {}</td>{}{}<td>{}</td></tr>",
-            esc(s(nd, "node")), esc(s(nd, "status")), gs.len(),
-            cellule(cr, cpu, SEUIL_CPU), cellule(ct, cpu, SEUIL_CPU), n(nd, "cpu") * 100.0,
-            gib(mr), gib(mt), gib(mem), cellule(mr, mem, SEUIL_MEM), cellule(mt, mem, SEUIL_MEM), gib(n(nd, "mem")));
+        let v = [cpu, somme(&gs, "maxcpu", true), somme(&gs, "maxcpu", false), mem, somme(&gs, "maxmem", true), somme(&gs, "maxmem", false)];
+        lignes_base += &format!(
+            "<tr><td>{}</td><td>{}</td><td>{actifs}/{}</td><td>{cpu}</td><td>{:.0}%</td><td>{}</td><td>{} ({:.0}%)</td></tr>",
+            esc(s(nd, "node")), esc(s(nd, "status")), gs.len(), n(nd, "cpu") * 100.0,
+            gib(mem), gib(n(nd, "mem")), if mem > 0.0 { n(nd, "mem") / mem * 100.0 } else { 0.0 });
+        lignes_over += &ligne_over(&esc(s(nd, "node")), v, "");
+        tot.iter_mut().zip(v).for_each(|(t, x)| *t += x);
     }
+    lignes_over += &ligne_over("Cluster", tot, " class=t");
 
     let mut stockages: Vec<&Value> = res.iter().filter(|r| s(r, "type") == "storage").collect();
     stockages.sort_by_key(|r| (s(r, "storage"), s(r, "node")));
@@ -93,10 +104,11 @@ fn rendre(res: &[Value], contenus: &Contenus) -> String {
         }
         let (total, utilise) = (n(st, "maxdisk"), n(st, "disk"));
         lignes_s += &format!(
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td>{}<td>{} ({:.0}%)</td></tr>",
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td>{}<td>{}</td><td>{} ({:.0}%)</td></tr>",
             esc(s(st, "storage")), if n(st, "shared") > 0.0 { "partagé".into() } else { esc(s(st, "node")) },
             esc(s(st, "plugintype")), prov.map_or("?".into(), gib), gib(total),
             prov.map_or("<td>?</td>".into(), |p| cellule(p, total, SEUIL_DISK)),
+            prov.map_or("?".into(), |p| format!("{:+.0} Gio", (p - total) / GIB)),
             gib(utilise), if total > 0.0 { utilise / total * 100.0 } else { 0.0 });
     }
 
@@ -104,16 +116,20 @@ fn rendre(res: &[Value], contenus: &Contenus) -> String {
 <title>Proxmox — sur-provisionnement</title><style>
 body{{font:14px system-ui,sans-serif;margin:2rem;color:#222;background:#fafafa}}
 table{{border-collapse:collapse;margin-bottom:2rem}}td,th{{border:1px solid #ccc;padding:.35rem .6rem;text-align:right;white-space:nowrap}}
-td:first-child,th:first-child{{text-align:left}}th{{background:#eee}}.a{{background:#f8d0cc;font-weight:600}}
+td:first-child,th:first-child{{text-align:left}}th{{background:#eee}}.a{{background:#f8d0cc;font-weight:600}}.t td{{font-weight:600;border-top:2px solid #888}}
 @media(prefers-color-scheme:dark){{body{{color:#ddd;background:#1b1b1b}}th{{background:#2a2a2a}}td,th{{border-color:#444}}.a{{background:#6b2620}}}}
 </style></head><body>
 <h1>Proxmox — sur-provisionnement</h1>
-<p>Alloué = somme des VM/CT (hors templates), « actives » puis « toutes ». Rouge : CPU &gt; {SEUIL_CPU}×, RAM &gt; {SEUIL_MEM}×, disque &gt; {SEUIL_DISK}×. Rafraîchi chaque minute.</p>
-<h2>Nœuds</h2><table><tr><th>Nœud</th><th>Statut</th><th>Invités actifs</th><th>vCPU actives / toutes sur threads</th>
-<th>Ratio actives</th><th>Ratio toutes</th><th>CPU réel</th><th>RAM actives / toutes sur physique</th>
-<th>Ratio actives</th><th>Ratio toutes</th><th>RAM réelle</th></tr>{lignes_n}</table>
-<h2>Stockage (disques de VM/CT)</h2><table><tr><th>Stockage</th><th>Nœud</th><th>Type</th><th>Provisionné</th>
-<th>Capacité</th><th>Ratio</th><th>Réellement utilisé</th></tr>{lignes_s}</table></body></html>"#)
+<p>Rafraîchi chaque minute.</p>
+<h2>Nœuds — base</h2><table><tr><th>Nœud</th><th>Statut</th><th>Invités actifs</th><th>Threads</th><th>CPU réel</th>
+<th>RAM physique</th><th>RAM utilisée</th></tr>{lignes_base}</table>
+<h2>Overhead — alloué vs physique</h2>
+<p>Alloué = somme des VM/CT (hors templates), « actives » puis « toutes ». Dépassement = toutes − physique (négatif = marge).
+Rouge : CPU &gt; {SEUIL_CPU}×, RAM &gt; {SEUIL_MEM}×, disque &gt; {SEUIL_DISK}×.</p>
+<table><tr><th>Nœud</th><th>vCPU actives / toutes sur threads</th><th>Ratio actives</th><th>Ratio toutes</th><th>Dépassement vCPU</th>
+<th>RAM actives / toutes sur physique</th><th>Ratio actives</th><th>Ratio toutes</th><th>Dépassement RAM</th></tr>{lignes_over}</table>
+<table><tr><th>Stockage (disques VM/CT)</th><th>Nœud</th><th>Type</th><th>Provisionné</th>
+<th>Capacité</th><th>Ratio</th><th>Dépassement</th><th>Réellement utilisé</th></tr>{lignes_s}</table></body></html>"#)
 }
 
 fn main() {
@@ -169,6 +185,7 @@ mod tests {
         let g = GIB;
         let res = json!([
             {"type":"node","node":"pve1","status":"online","maxcpu":8,"maxmem":32.0*g,"cpu":0.2,"mem":10.0*g},
+            {"type":"node","node":"pve2","status":"online","maxcpu":8,"maxmem":32.0*g},
             {"type":"qemu","node":"pve1","status":"running","maxcpu":16,"maxmem":24.0*g},
             {"type":"lxc","node":"pve1","status":"stopped","maxcpu":24,"maxmem":16.0*g},
             {"type":"qemu","node":"pve1","status":"stopped","maxcpu":99,"maxmem":99.0*g,"template":1},
@@ -190,7 +207,12 @@ mod tests {
         assert_eq!(appels.borrow().len(), 3, "nfs partagé lu une seule fois"); // resources + local-lvm + nfs
         assert!(page.contains("16 / 40 sur 8"));
         for r in ["2.00×", "5.00×", "0.75×", "1.25×", "1.20×", "0.10×"] { assert!(page.contains(r), "{r}"); }
-        assert_eq!(page.matches(" class=a").count(), 3); // CPU toutes 5×, RAM toutes 1.25×, local-lvm 1.2×
+        // dépassements : pve1, puis la ligne Cluster (pve2 vide ajoute 8 threads et 32 Gio), puis le stockage
+        for d in ["<td>+32</td>", "<td>+8 Gio</td>", "16 / 40 sur 16", "2.50×", "<td>+24</td>", "<td>-24 Gio</td>", "<td>+20 Gio</td>", "<td>-90 Gio</td>", "0 / 0 sur 8"] {
+            assert!(page.contains(d), "{d}");
+        }
+        assert_eq!(page.matches(" class=a").count(), 3);
+        assert!(!page.contains("-0"), "pas de -0"); // CPU toutes 5×, RAM toutes 1.25×, local-lvm 1.2×
         assert_eq!(page.matches("<td>nfs</td>").count(), 1);
     }
 }
