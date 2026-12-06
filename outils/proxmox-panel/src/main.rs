@@ -19,6 +19,8 @@ const SEUIL_CPU: f64 = 4.0;
 const SEUIL_MEM: f64 = 1.0;
 const SEUIL_DISK: f64 = 1.0;
 const GIB: f64 = 1073741824.0;
+// VM allumée utilisant moins de ce % de sa RAM : marquée surdimensionnée
+const SOUS_UTIL: f64 = 50.0;
 
 fn n(v: &Value, k: &str) -> f64 {
     v[k].as_f64().unwrap_or(0.0)
@@ -77,7 +79,7 @@ fn disque<'a>(k: &str, v: &'a str) -> Option<(&'a str, f64)> {
 fn collecter(api: &dyn Fn(&str) -> Result<Value, String>) -> Result<String, String> {
     let res = api("/cluster/resources")?;
     let res = res.as_array().ok_or("réponse inattendue")?;
-    let (mut prov, mut illisibles) = (HashMap::new(), 0);
+    let (mut prov, mut par_vm, mut illisibles) = (HashMap::new(), HashMap::new(), 0);
     // templates inclus : leurs disques occupent le stockage
     for g in res.iter().filter(|g| matches!(s(g, "type"), "qemu" | "lxc")) {
         let Ok(conf) = api(&format!("/nodes/{}/{}/{}/config", s(g, "node"), s(g, "type"), g["vmid"])) else {
@@ -86,12 +88,13 @@ fn collecter(api: &dyn Fn(&str) -> Result<Value, String>) -> Result<String, Stri
         };
         for (k, v) in conf.as_object().into_iter().flatten() {
             let Some((nom, octets)) = disque(k, v.as_str().unwrap_or("")) else { continue };
+            *par_vm.entry(g["vmid"].to_string()).or_insert(0.0) += octets;
             if let Some(st) = res.iter().find(|r| s(r, "type") == "storage" && s(r, "node") == s(g, "node") && s(r, "storage") == nom) {
                 *prov.entry(cle(st)).or_insert(0.0) += octets;
             }
         }
     }
-    Ok(rendre(res, &prov, illisibles))
+    Ok(rendre(res, &prov, &par_vm, illisibles))
 }
 
 // v = [threads, vCPU actives, vCPU toutes, RAM physique, RAM actives, RAM toutes]
@@ -104,12 +107,13 @@ fn ligne_over(nom: &str, v: [f64; 6], classe: &str) -> String {
         gib(mr), gib(mt), gib(mem), cellule(mr, mem, SEUIL_MEM), cellule(mt, mem, SEUIL_MEM), (mt - mem) / GIB)
 }
 
-fn rendre(res: &[Value], prov: &HashMap<String, f64>, illisibles: usize) -> String {
+fn rendre(res: &[Value], prov: &HashMap<String, f64>, par_vm: &HashMap<String, f64>, illisibles: usize) -> String {
     let invites: Vec<&Value> = res.iter()
         .filter(|g| matches!(s(g, "type"), "qemu" | "lxc") && n(g, "template") == 0.0).collect();
     let mut noeuds: Vec<&Value> = res.iter().filter(|r| s(r, "type") == "node").collect();
     noeuds.sort_by_key(|r| s(r, "node"));
     let (mut lignes_base, mut lignes_over, mut tot) = (String::new(), String::new(), [0.0; 6]);
+    let plusieurs = noeuds.len() > 1;
     for nd in noeuds {
         let gs: Vec<&Value> = invites.iter().copied().filter(|g| s(g, "node") == s(nd, "node")).collect();
         let actifs = gs.iter().filter(|g| s(g, "status") == "running").count();
@@ -123,7 +127,32 @@ fn rendre(res: &[Value], prov: &HashMap<String, f64>, illisibles: usize) -> Stri
         lignes_over += &ligne_over(&esc(s(nd, "node")), v, "");
         tot.iter_mut().zip(v).for_each(|(t, x)| *t += x);
     }
-    lignes_over += &ligne_over("Cluster", tot, " class=t");
+    if plusieurs {
+        lignes_over += &ligne_over("Cluster", tot, " class=t");
+    }
+
+    // shortcut: CPU et RAM instantanés (pas de moyenne), lire rrddata si les pics faussent le verdict
+    let mut vms = invites.clone();
+    let libre = |g: &Value| if s(g, "status") == "running" { n(g, "maxmem") - n(g, "mem") } else { -1.0 };
+    vms.sort_by(|a, b| libre(b).total_cmp(&libre(a)));
+    let mut lignes_vm = String::new();
+    for g in vms {
+        let (actif, mm, m) = (s(g, "status") == "running", n(g, "maxmem"), n(g, "mem"));
+        let pm = if mm > 0.0 { m / mm * 100.0 } else { 0.0 };
+        let conso = if actif {
+            format!("<td>{:.1} ({:.0}%)</td><td>{}</td><td class=o style=--p:{pm:.0}%>{} ({pm:.0}%)</td><td>{}</td>",
+                n(g, "cpu") * n(g, "maxcpu"), n(g, "cpu") * 100.0, gib(mm), gib(m), gib((mm - m).max(0.0)))
+        } else {
+            format!("<td>—</td><td>{}</td><td>—</td><td>—</td>", gib(mm))
+        };
+        lignes_vm += &format!(
+            "<tr><td>{} {}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td>{conso}<td>{}</td><td>{}</td><td>{}</td></tr>",
+            g["vmid"], esc(s(g, "name")), if s(g, "type") == "lxc" { "CT" } else { "VM" }, esc(s(g, "node")),
+            match s(g, "status") { "running" => "✓ allumée".into(), "stopped" => "éteinte".into(), x => esc(x) }, n(g, "maxcpu"),
+            par_vm.get(&g["vmid"].to_string()).map_or("—".into(), |&d| gib(d)),
+            if n(g, "disk") > 0.0 { gib(n(g, "disk")) } else { "—".into() },
+            if actif && pm < SOUS_UTIL { "<span class=sd>▼ surdimensionnée</span>" } else { "" });
+    }
 
     let mut stockages: Vec<&Value> = res.iter().filter(|r| s(r, "type") == "storage").collect();
     stockages.sort_by_key(|r| (s(r, "storage"), s(r, "node")));
@@ -168,6 +197,7 @@ table{{border-collapse:collapse;width:100%}}td,th{{border-bottom:1px solid var(-
 td:first-child,th:first-child{{text-align:left}}th{{font-weight:500;color:var(--doux)}}tr:last-child td{{border-bottom:0}}
 td[style]{{background-image:linear-gradient(90deg,var(--c) var(--p),transparent 0);background-size:100% 3px;background-repeat:no-repeat;background-position:bottom}}
 td.a{{background-color:color-mix(in srgb,#dc3c3d 18%,transparent);font-weight:600}}.t td{{font-weight:600;border-top:2px solid var(--doux)}}.hs{{color:#dc3c3d}}
+.sd{{color:#9a6700}}@media(prefers-color-scheme:dark){{.sd{{color:#fbb315}}}}
 </style></head><body>
 <h1>Proxmox — sur-provisionnement</h1><p>Total cluster, VM/CT allumées et éteintes (hors templates). Rafraîchi chaque minute.</p>
 <div class=tuiles>{tuiles}</div>{alerte}
@@ -179,7 +209,13 @@ Seuils : CPU {SEUIL_CPU}×, RAM {SEUIL_MEM}×, disque {SEUIL_DISK}× ; orange d�
 <div class=boite><table><tr><th>Nœud</th><th>vCPU actives / toutes sur threads</th><th>Ratio actives</th><th>Ratio toutes</th><th>Dépassement vCPU</th>
 <th>RAM actives / toutes sur physique</th><th>Ratio actives</th><th>Ratio toutes</th><th>Dépassement RAM</th></tr>{lignes_over}</table></div>
 <div class=boite><table><tr><th>Stockage (disques VM/CT)</th><th>Nœud</th><th>Type</th><th>Provisionné</th>
-<th>Capacité</th><th>Ratio</th><th>Dépassement</th><th>Réellement utilisé</th></tr>{lignes_s}</table></div></body></html>"#)
+<th>Capacité</th><th>Ratio</th><th>Dépassement</th><th>Réellement utilisé</th></tr>{lignes_s}</table></div>
+<h2>VM/CT — alloué vs consommé</h2>
+<p>Triées par RAM inutilisée. Valeurs instantanées. Surdimensionnée = allumée et utilise moins de {SOUS_UTIL} % de sa RAM
+(RAM d'une VM fiable seulement avec le pilote ballooning). Disque utilisé : connu seulement pour les CT.</p>
+<div class=boite><table><tr><th>VM/CT</th><th>Type</th><th>Nœud</th><th>Statut</th><th>vCPU</th><th>CPU utilisé (vCPU)</th>
+<th>RAM allouée</th><th>RAM utilisée</th><th>RAM inutilisée</th><th>Disque provisionné</th><th>Disque utilisé</th><th></th></tr>{lignes_vm}</table></div>
+</body></html>"#)
 }
 
 fn main() {
@@ -236,8 +272,8 @@ mod tests {
         let res = json!([
             {"type":"node","node":"pve1","status":"online","maxcpu":8,"maxmem":32.0*g,"cpu":0.2,"mem":10.0*g},
             {"type":"node","node":"pve2","status":"online","maxcpu":8,"maxmem":32.0*g},
-            {"type":"qemu","vmid":100,"node":"pve1","status":"running","maxcpu":16,"maxmem":24.0*g},
-            {"type":"lxc","vmid":101,"node":"pve1","status":"stopped","maxcpu":24,"maxmem":16.0*g},
+            {"type":"qemu","vmid":100,"name":"web","node":"pve1","status":"running","maxcpu":16,"maxmem":24.0*g,"mem":6.0*g,"cpu":0.25},
+            {"type":"lxc","vmid":101,"name":"db","node":"pve1","status":"stopped","maxcpu":24,"maxmem":16.0*g},
             {"type":"qemu","vmid":102,"node":"pve1","status":"stopped","maxcpu":99,"maxmem":99.0*g,"template":1},
             {"type":"storage","id":"storage/pve1/local-lvm","storage":"local-lvm","node":"pve1","status":"available","maxdisk":100.0*g,"disk":30.0*g},
             {"type":"storage","id":"storage/pve1/nfs","storage":"nfs","node":"pve1","shared":1,"status":"available","maxdisk":100.0*g},
@@ -269,6 +305,17 @@ mod tests {
         assert!(!page.contains("-0"), "pas de -0");
         assert_eq!(page.matches("<td>nfs</td>").count(), 1);
         assert!(!page.contains("illisible"));
+        // ligne VM : 4 vCPU utilisés sur 16, 6/24 Gio (25 %) → surdimensionnée, disque 120 Gio (cdrom ignoré)
+        for d in ["<td>100 web</td>", "<td>4.0 (25%)</td>", "6 Gio (25%)", "<td>18 Gio</td>", "<td>120 Gio</td>", "<td>101 db</td><td>CT</td>"] {
+            assert!(page.contains(d), "{d}");
+        }
+        assert_eq!(page.matches("▼ surdimensionnée").count(), 1);
+        assert!(page.find("100 web").unwrap() < page.find("101 db").unwrap(), "éteintes en dernier");
+        assert!(!page.contains("102"), "template absent de la liste");
+
+        // un seul nœud : pas de ligne Cluster en doublon
+        let seul: Vec<Value> = res.as_array().unwrap().iter().filter(|r| r["node"] != "pve2").cloned().collect();
+        assert!(!rendre(&seul, &HashMap::new(), &HashMap::new(), 0).contains("Cluster"));
 
         let refus = |c: &str| if c == "/cluster/resources" { Ok(res.clone()) } else { Err("403".to_string()) };
         assert!(collecter(&refus).unwrap().contains("Config illisible pour 3 VM/CT"));
