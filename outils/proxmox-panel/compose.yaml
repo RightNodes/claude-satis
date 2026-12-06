@@ -1,0 +1,16 @@
+# docker compose up -d --build   puis http://127.0.0.1:8080
+services:
+  proxmox-panel:
+    build: .
+    restart: unless-stopped
+    env_file: proxmox-panel.env  # PVE_HOST, PVE_TOKEN et options (voir proxmox-panel.env.exemple)
+    environment:
+      PVE_CA: /ca.pem
+    volumes:
+      - ./pve-root-ca.pem:/ca.pem:ro  # copie de /etc/pve/pve-root-ca.pem
+      # - ./perso.css:/perso.css:ro   # avec CSS=/perso.css dans le .env
+    ports:
+      - "127.0.0.1:8080:8080"  # local seulement : la page n'a pas de mot de passe
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
