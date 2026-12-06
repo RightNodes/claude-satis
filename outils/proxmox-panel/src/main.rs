@@ -146,6 +146,57 @@ fn ligne_over(nom: &str, v: [f64; 6], classe: &str, c: &Conf) -> String {
         gib(mr), gib(mt), gib(mem), cellule(mr, mem, c.mem), cellule(mt, mem, c.mem), (mt - mem) / GIB)
 }
 
+// (tuile de synthèse, section) des sauvegardes ; sans_job = None si le droit Sys.Audit sur / manque
+fn sauvegardes(invites: &[&Value], sans_job: Option<&HashSet<String>>, taches: &Value, maintenant: f64) -> (String, String) {
+match sans_job {
+    None => ("<div class=tuile><span>Sauvegardes</span><b>?</b><small>droit Sys.Audit sur / manquant</small></div>".into(),
+             "<p class=hs>⚠ Sauvegardes illisibles : il manque Sys.Audit sur / (commande pveum acl … --propagate 0).</p>".into()),
+    Some(sj) => {
+        let manquants: Vec<String> = invites.iter().filter(|g| sj.contains(&g["vmid"].to_string()))
+            .map(|g| format!("{} {}", g["vmid"], esc(s(g, "name")))).collect();
+        let resume = if manquants.is_empty() {
+            "<p>✓ Toutes les VM/CT sont dans un job de sauvegarde.</p>".to_string()
+        } else {
+            format!("<p class=hs>⚠ {} VM/CT dans aucun job de sauvegarde : {}</p>", manquants.len(), manquants.join(", "))
+        };
+        // un job lance une tâche vzdump par nœud : on garde la plus récente de chaque nœud
+        let mut derniere: HashMap<&str, &Value> = HashMap::new();
+        for t in taches.as_array().into_iter().flatten().filter(|t| s(t, "type") == "vzdump") {
+            let d = derniere.entry(s(t, "node")).or_insert(t);
+            if n(t, "starttime") > n(d, "starttime") { *d = t; }
+        }
+        let mut derniere: Vec<&Value> = derniere.into_values().collect();
+        derniere.sort_by_key(|t| s(t, "node"));
+        let erreur = derniere.iter().any(|t| t["status"].as_str().is_some_and(|x| x != "OK" && !x.starts_with("WARNINGS")));
+        let (ok, total) = (invites.len() - manquants.len(), invites.len());
+        let (e, lib) = match (manquants.len(), erreur) {
+            (0, false) => ("o", "✓ tout est couvert".to_string()),
+            (0, true) => ("a", "⚠ dernière sauvegarde en erreur".to_string()),
+            (m, _) => ("a", format!("⚠ {m} sans job")),
+        };
+        let tuile = format!("<div class=tuile><span>Sauvegardes</span><b>{ok}/{total}</b><div class=jauge><i class={e} style=width:{:.0}%></i></div>\
+            <small>VM/CT dans un job<br>{lib}</small></div>", if total > 0 { ok as f64 / total as f64 * 100.0 } else { 100.0 });
+        let lignes: String = derniere.iter().map(|t| {
+            let (debut, fin) = (n(t, "starttime"), n(t, "endtime"));
+            let resultat = match t["status"].as_str() {
+                None => "en cours".to_string(),
+                Some("OK") => "✓ OK".to_string(),
+                Some(x) if x.starts_with("WARNINGS") => format!("<span class=sd>⚠ {}</span>", esc(x)),
+                Some(x) => format!("<span class=hs>⚠ {}</span>", esc(x)),
+            };
+            let duree = if fin > 0.0 { format!("{:.0} min", (fin - debut) / 60.0) } else { "—".into() };
+            format!("<tr><td>{}</td><td>{}</td><td>{duree}</td><td>{resultat}</td></tr>", esc(s(t, "node")), il_y_a(maintenant - debut))
+        }).collect();
+        let section = if lignes.is_empty() {
+            resume + "<p>Aucune sauvegarde dans les tâches récentes du cluster.</p>"
+        } else {
+            resume + "<div class=boite><table><tr><th>Nœud</th><th>Dernière sauvegarde</th><th>Durée</th><th>Résultat</th></tr>" + &lignes + "</table></div>"
+        };
+        (tuile, section)
+    }
+}
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rendre(res: &[Value], prov: &HashMap<String, f64>, par_vm: &HashMap<String, f64>, illisibles: usize,
           sans_job: Option<&HashSet<String>>, taches: &Value, maintenant: f64, c: &Conf) -> String {
@@ -216,64 +267,29 @@ fn rendre(res: &[Value], prov: &HashMap<String, f64>, par_vm: &HashMap<String, f
             esc(s(st, "plugintype")), gib(p), gib(total), cellule(p, total, c.disk), (p - total) / GIB,
             gib(utilise), if total > 0.0 { utilise / total * 100.0 } else { 0.0 });
     }
-    let [cpu, _, ct, mem, _, mt] = tot;
-    let tuiles = tuile("vCPU", ct, cpu, c.cpu, &format!("{ct} vCPU sur {cpu} threads"))
-        + &tuile("RAM", mt, mem, c.mem, &format!("{} sur {}", gib(mt), gib(mem)))
-        + &tuile("Disque", disque_tot[0], disque_tot[1], c.disk, &format!("{} sur {}", gib(disque_tot[0]), gib(disque_tot[1])));
     let alerte = if illisibles > 0 {
         format!("<p class=hs>⚠ Config illisible pour {illisibles} VM/CT : disque sous-estimé (droit VM.Audit manquant ?).</p>")
     } else { String::new() };
 
-    let sauvegardes = match sans_job {
-        None => "<p class=hs>⚠ Sauvegardes illisibles : il manque Sys.Audit sur / (commande pveum acl … --propagate 0).</p>".to_string(),
-        Some(sj) => {
-            let manquants: Vec<String> = invites.iter().filter(|g| sj.contains(&g["vmid"].to_string()))
-                .map(|g| format!("{} {}", g["vmid"], esc(s(g, "name")))).collect();
-            let resume = if manquants.is_empty() {
-                "<p>✓ Toutes les VM/CT sont dans un job de sauvegarde.</p>".to_string()
-            } else {
-                format!("<p class=hs>⚠ {} VM/CT dans aucun job de sauvegarde : {}</p>", manquants.len(), manquants.join(", "))
-            };
-            // un job lance une tâche vzdump par nœud : on garde la plus récente de chaque nœud
-            let mut derniere: HashMap<&str, &Value> = HashMap::new();
-            for t in taches.as_array().into_iter().flatten().filter(|t| s(t, "type") == "vzdump") {
-                let d = derniere.entry(s(t, "node")).or_insert(t);
-                if n(t, "starttime") > n(d, "starttime") { *d = t; }
-            }
-            let mut derniere: Vec<&Value> = derniere.into_values().collect();
-            derniere.sort_by_key(|t| s(t, "node"));
-            let lignes: String = derniere.iter().map(|t| {
-                let (debut, fin) = (n(t, "starttime"), n(t, "endtime"));
-                let resultat = match t["status"].as_str() {
-                    None => "en cours".to_string(),
-                    Some("OK") => "✓ OK".to_string(),
-                    Some(x) if x.starts_with("WARNINGS") => format!("<span class=sd>⚠ {}</span>", esc(x)),
-                    Some(x) => format!("<span class=hs>⚠ {}</span>", esc(x)),
-                };
-                let duree = if fin > 0.0 { format!("{:.0} min", (fin - debut) / 60.0) } else { "—".into() };
-                format!("<tr><td>{}</td><td>{}</td><td>{duree}</td><td>{resultat}</td></tr>", esc(s(t, "node")), il_y_a(maintenant - debut))
-            }).collect();
-            if lignes.is_empty() {
-                resume + "<p>Aucune sauvegarde dans les tâches récentes du cluster.</p>"
-            } else {
-                resume + "<div class=boite><table><tr><th>Nœud</th><th>Dernière sauvegarde</th><th>Durée</th><th>Résultat</th></tr>" + &lignes + "</table></div>"
-            }
-        }
-    };
-    let sombre = ":root{--fond:#141414;--carte:#1f1f1f;--trait:#303030;--txt:#e6e6e6;--doux:#9a9a9a;--sd:#fbb315}";
-    let theme = match c.theme.as_str() {
-        "clair" => String::new(),
-        "sombre" => sombre.to_string(),
-        _ => format!("@media(prefers-color-scheme:dark){{{sombre}}}"),
-    };
+    let (tuile_sauv, sauvegardes) = sauvegardes(&invites, sans_job, taches, maintenant);
+    let [cpu, _, ct, mem, _, mt] = tot;
+    let tuiles = tuile("vCPU", ct, cpu, c.cpu, &format!("{ct} vCPU sur {cpu} threads"))
+        + &tuile("RAM", mt, mem, c.mem, &format!("{} sur {}", gib(mt), gib(mem)))
+        + &tuile("Disque", disque_tot[0], disque_tot[1], c.disk, &format!("{} sur {}", gib(disque_tot[0]), gib(disque_tot[1])))
+        + &tuile_sauv;
+    let sombre = "--fond:#141414;--carte:#1f1f1f;--trait:#303030;--txt:#e6e6e6;--doux:#9a9a9a;--sd:#fbb315";
+    // THEME = thème par défaut ; le bouton de la page le remplace (mémorisé dans le navigateur)
+    let theme = match c.theme.as_str() { "clair" => "clair", "sombre" => "sombre", _ => "auto" };
     let (titre, css, rafraichir, (scpu, smem, sdisk, sous)) = (esc(&c.titre), &c.css, c.rafraichir, (c.cpu, c.mem, c.disk, c.sous_util));
 
     format!(r#"<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8"><meta http-equiv="refresh" content="{rafraichir}">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>{titre} — sur-provisionnement</title><style>
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>{titre} — sur-provisionnement</title>
+<script>document.documentElement.dataset.theme=localStorage.theme||"{theme}"</script><style>
 :root{{--fond:#f6f6f4;--carte:#fff;--trait:#e7e7e7;--txt:#1d1d1d;--doux:#6b6b6b;--sd:#9a6700}}
-{theme}
+@media(prefers-color-scheme:dark){{:root[data-theme=auto]{{{sombre}}}}}:root[data-theme=sombre]{{{sombre}}}
 body{{font:14px/1.45 system-ui,sans-serif;margin:0 auto;padding:1.5rem;max-width:90rem;color:var(--txt);background:var(--fond)}}
-h1{{font-size:1.4rem;margin:0}}h2{{font-size:1.05rem;margin:2rem 0 .5rem}}p,small{{color:var(--doux)}}
+h1{{font-size:1.4rem;margin:0}}header{{display:flex;justify-content:space-between;align-items:center;gap:1rem}}
+button{{font:inherit;color:var(--txt);background:var(--carte);border:1px solid var(--trait);border-radius:8px;padding:.3rem .8rem;cursor:pointer}}h2{{font-size:1.05rem;margin:2rem 0 .5rem}}p,small{{color:var(--doux)}}
 .tuiles{{display:grid;grid-template-columns:repeat(auto-fit,minmax(14rem,1fr));gap:1rem;margin-top:1rem}}
 .tuile{{background:var(--carte);border:1px solid var(--trait);border-radius:10px;padding:1rem}}
 .tuile span{{display:block;color:var(--doux)}}.tuile b{{font-size:2.2rem;font-weight:600}}
@@ -286,7 +302,7 @@ td[style]{{background-image:linear-gradient(90deg,var(--c) var(--p),transparent 
 td.a{{background-color:color-mix(in srgb,#dc3c3d 18%,transparent);font-weight:600}}.t td{{font-weight:600;border-top:2px solid var(--doux)}}.hs{{color:#dc3c3d}}
 .sd{{color:var(--sd)}}
 {css}</style></head><body>
-<h1>{titre} — sur-provisionnement</h1><p>Total cluster, VM/CT allumées et éteintes (hors templates). Rafraîchi toutes les {rafraichir} s.</p>
+<header><h1>{titre} — sur-provisionnement</h1><button id=theme type=button aria-label="Changer de thème"></button></header><p>Total cluster, VM/CT allumées et éteintes (hors templates). Rafraîchi toutes les {rafraichir} s.</p>
 <div class=tuiles>{tuiles}</div>{alerte}
 <h2>Nœuds — base</h2><div class=boite><table><tr><th>Nœud</th><th>Statut</th><th>Invités actifs</th><th>Threads</th><th>CPU réel</th>
 <th>RAM physique</th><th>RAM utilisée</th></tr>{lignes_base}</table></div>
@@ -303,6 +319,11 @@ Seuils : CPU {scpu}×, RAM {smem}×, disque {sdisk}× ; orange dès 80 % du seui
 <div class=boite><table><tr><th>VM/CT</th><th>Type</th><th>Nœud</th><th>Statut</th><th>vCPU</th><th>CPU utilisé (vCPU)</th>
 <th>RAM allouée</th><th>RAM utilisée</th><th>RAM inutilisée</th><th>Disque provisionné</th><th>Disque utilisé</th><th>Sauvegarde</th><th></th></tr>{lignes_vm}</table></div>
 <h2>Sauvegardes</h2>{sauvegardes}
+<script>
+const r=document.documentElement,b=document.getElementById("theme"),nom={{auto:"Thème : auto",clair:"Thème : clair",sombre:"Thème : sombre"}};
+const maj=()=>b.textContent=nom[r.dataset.theme]||nom.auto;
+b.onclick=()=>{{r.dataset.theme=localStorage.theme={{auto:"clair",clair:"sombre"}}[r.dataset.theme]||"auto";maj()}};maj();
+</script>
 </body></html>"#)
 }
 
@@ -397,7 +418,7 @@ mod tests {
         for d in ["<td>+32</td>", "<td>+8 Gio</td>", "16 / 40 sur 16", "2.50×", "<td>+24</td>", "<td>-24 Gio</td>", "<td>+20 Gio</td>", "<td>-80 Gio</td>", "0 / 0 sur 8"] {
             assert!(page.contains(d), "{d}");
         }
-        assert_eq!(page.matches(" class=a").count(), 3); // CPU toutes 5×, RAM toutes 1.25×, local-lvm 1.2×
+        assert_eq!(page.matches("<td class=a").count(), 3); // CPU toutes 5×, RAM toutes 1.25×, local-lvm 1.2×
         assert!(page.contains("140 Gio sur 200 Gio"), "tuile disque");
         assert!(!page.contains("-0"), "pas de -0");
         assert_eq!(page.matches("<td>nfs</td>").count(), 1);
@@ -414,7 +435,8 @@ mod tests {
         assert_eq!(page.matches("✓ OK").count(), 1);
         assert_eq!(page.matches("⚠ job errors").count(), 1, "seule la dernière tâche de chaque nœud");
         assert!(page.contains("<td>10 min</td>") && page.contains("<td>1 min</td>"));
-        assert!(page.contains("@media(prefers-color-scheme:dark)") && page.contains("content=\"60\""));
+        assert!(page.contains("localStorage.theme||\"auto\"") && page.contains("content=\"60\""));
+        assert!(page.contains("<b>1/2</b>") && page.contains("⚠ 1 sans job"), "tuile sauvegardes : 101 db sans job");
 
         // un seul nœud : pas de ligne Cluster en doublon
         let seul: Vec<Value> = res.as_array().unwrap().iter().filter(|r| r["node"] != "pve2").cloned().collect();
@@ -428,8 +450,8 @@ mod tests {
             "SEUIL_CPU" => Some("6".into()), "RAFRAICHIR" => Some("30".into()), _ => None });
         let page = collecter(&api, &perso).unwrap();
         assert!(page.contains("<h1>Labo &lt;1&gt; — sur-provisionnement") && page.contains("content=\"30\""));
-        assert!(page.contains("\n:root{--fond:#141414") && !page.contains("@media(prefers"), "thème sombre forcé");
-        assert!(page.contains("CPU 6×") && page.matches(" class=a").count() == 2, "5× passe sous le seuil 6×");
+        assert!(page.contains("localStorage.theme||\"sombre\""), "thème sombre par défaut");
+        assert!(page.contains("CPU 6×") && page.matches("<td class=a").count() == 2, "5× passe sous le seuil 6×");
     }
 
     #[test]
