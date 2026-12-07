@@ -3,7 +3,7 @@
 # Secrets hors du store Nix (lisible par tous) : /etc/proxmox-panel.env, en chmod 600 :
 #   PVE_HOST=pve.lan:8006
 #   PVE_TOKEN=panel@pve!lecture=<uuid>
-#   PVE_CA=/etc/pve-root-ca.pem
+#   PVE_CA_FILE=/etc/pve-root-ca.pem
 # Plusieurs clusters (PVE2_HOST…), sections, apparence, seuils : voir .env.exemple
 { pkgs, lib, ... }:
 let

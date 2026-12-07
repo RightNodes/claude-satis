@@ -4,27 +4,30 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::cell::RefCell;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use std::{env, net::TcpListener};
+use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::env;
 use ureq::tls::{Certificate, RootCerts, TlsConfig};
 
 const USAGE: &str = "\
-  PVE_HOST=pve.lan:8006 PVE_TOKEN='panel@pve!lecture=<uuid>' PVE_CA=pve-root-ca.pem proxmox-panel
+  PVE_HOST=pve.lan:8006 PVE_TOKEN='panel@pve!lecture=<uuid>' PVE_CA_FILE=pve-root-ca.pem proxmox-panel
   puis ouvrir http://127.0.0.1:8080
 Plusieurs clusters : PVE1_HOST, PVE1_TOKEN, PVE2_HOST… (jusqu'à PVE99), un onglet chacun.
-  Par cluster : _HOST, _TOKEN, _CA, _INSECURE, _NOM (nom de l'onglet, défaut : l'hôte).
+  Par cluster : _HOST, _TOKEN, _CA_FILE ou _CA_PEM, _INSECURE, _NOM (nom de l'onglet, défaut : l'hôte).
 Token en lecture seule, droits minimaux (en root sur un nœud) :
   pveum role add PanelLecture --privs \"Sys.Audit VM.Audit Datastore.Audit\"
   pveum user add panel@pve          # sans mot de passe : ne peut pas se connecter
   for p in /nodes /vms /storage; do pveum acl modify $p --users panel@pve --roles PanelLecture; done
   pveum acl modify / --users panel@pve --roles PanelLecture --propagate 0   # sauvegardes
   pveum user token add panel@pve lecture --privsep 0
-PVE_CA : copie de /etc/pve/pve-root-ca.pem. PVE_INSECURE=1 coupe la vérification TLS (déconseillé).
+CA = /etc/pve/pve-root-ca.pem du cluster : chemin dans PVE_CA_FILE (ex. /run/secrets/pve_ca)
+  ou contenu dans PVE_CA_PEM (\\n accepté à la place des retours à la ligne).
+PVE_INSECURE=1 coupe la vérification TLS (déconseillé).
 Une variable vide compte comme absente.
 Options (variable=défaut) :
-  ECOUTE=127.0.0.1:8080  adresse d'écoute ; 0.0.0.0 expose la page (sans mot de passe) au réseau
+  ECOUTE=127.0.0.1:8080  adresse d'écoute (0.0.0.0:8080 dans l'image Docker) ; la page n'a pas de mot de passe
   TITRE=Proxmox          titre de la page
   THEME=auto             auto, clair ou sombre
-  CSS=                   fichier CSS ajouté après le style intégré, ex. :root{--fond:#fdf6e3}
+  CSS=  CSS_FILE=        CSS ajouté après le style intégré, en contenu ou par chemin, ex. :root{--fond:#fdf6e3}
   RAFRAICHIR=10          secondes entre deux mises à jour en direct de la page (Proxmox actualise toutes les 10 s)
   CACHE=300              secondes de cache des configs VM et sauvegardes (CPU/RAM toujours relus)
   SEUIL_CPU=2,3,4  SEUIL_MEM=0.8,1  SEUIL_DISK=0.8,1
@@ -63,7 +66,7 @@ impl Conf {
         Conf {
             titre: var("TITRE").unwrap_or("Proxmox".into()),
             theme: var("THEME").unwrap_or_default(),
-            css: var("CSS").map(|f| std::fs::read_to_string(&f).unwrap_or_else(|e| panic!("CSS {f} : {e}"))).unwrap_or_default(),
+            css: fichier(&var, "CSS_FILE", "CSS").unwrap_or_default(),
             rafraichir: (nb("RAFRAICHIR", 10.0) as u32).max(1),
             cache: nb("CACHE", 300.0) as u64,
             cpu: paliers("SEUIL_CPU", "2,3,4"),
@@ -77,21 +80,31 @@ impl Conf {
     }
 }
 
+// fichier donné par chemin (ex. /run/secrets/…) ou par contenu ; \n littéraux acceptés pour les panels sans variable multiligne
+fn fichier(var: &impl Fn(&str) -> Option<String>, chemin: &str, contenu: &str) -> Option<String> {
+    match (var(chemin), var(contenu)) {
+        (Some(_), Some(_)) => panic!("{chemin} et {contenu} sont définis : n'en garder qu'un"),
+        (Some(f), None) => Some(std::fs::read_to_string(&f).unwrap_or_else(|e| panic!("{chemin}={f} : {e}"))),
+        (None, c) => c.map(|c| c.replace("\\n", "\n")),
+    }
+}
+
 struct Pve {
     nom: String,
     host: String,
     token: String,
-    ca: Option<String>,
+    ca: Option<String>, // contenu PEM
     insecure: bool,
 }
 // PVE_* puis PVE1_* … PVE99_* ; les trous sont permis (commenter PVE3_HOST retire ce cluster)
 fn lire_pve(var: impl Fn(&str) -> Option<String>) -> Vec<Pve> {
     std::iter::once("PVE".to_string()).chain((1..100).map(|i| format!("PVE{i}"))).filter_map(|p| {
         let host = var(&format!("{p}_HOST"))?;
+        assert!(var(&format!("{p}_CA")).is_none(), "{p}_CA est remplacé par {p}_CA_FILE (chemin) ou {p}_CA_PEM (contenu)");
         Some(Pve {
             nom: var(&format!("{p}_NOM")).unwrap_or_else(|| host.split(':').next().unwrap_or_default().to_string()),
             token: var(&format!("{p}_TOKEN")).unwrap_or_else(|| panic!("{p}_HOST défini sans {p}_TOKEN")),
-            ca: var(&format!("{p}_CA")),
+            ca: fichier(&var, &format!("{p}_CA_FILE"), &format!("{p}_CA_PEM")),
             insecure: var(&format!("{p}_INSECURE")).as_deref() == Some("1"),
             host,
         })
@@ -543,9 +556,9 @@ fn avec_cache(api: impl Fn(&str) -> Result<Value, String>, duree: Duration) -> i
 
 fn client(p: Pve, cache: Duration) -> (String, Api) {
     let mut tls = TlsConfig::builder();
-    if let Some(chemin) = &p.ca {
-        let pem = std::fs::read(chemin).unwrap_or_else(|e| panic!("{} : CA {chemin} illisible : {e}", p.nom));
-        tls = tls.root_certs(RootCerts::new_with_certs(&[Certificate::from_pem(&pem).unwrap_or_else(|e| panic!("{} : CA invalide : {e}", p.nom))]));
+    if let Some(pem) = &p.ca {
+        let ca = Certificate::from_pem(pem.as_bytes()).unwrap_or_else(|e| panic!("{} : CA invalide (PEM attendu) : {e}", p.nom));
+        tls = tls.root_certs(RootCerts::new_with_certs(&[ca]));
     }
     if p.insecure {
         tls = tls.disable_verification(true);
@@ -567,9 +580,31 @@ fn route(req: &[u8], nb: usize) -> Option<usize> {
     if chemin.is_empty() { Some(0) } else { chemin.parse().ok().filter(|&i| i < nb) }
 }
 
+// PID 1 d'un conteneur : sans gestionnaire, SIGTERM est ignoré et l'arrêt attend le SIGKILL
+extern "C" {
+    fn signal(signum: i32, gestionnaire: extern "C" fn(i32)) -> usize;
+    fn _exit(code: i32) -> !;
+}
+extern "C" fn arreter(_: i32) {
+    unsafe { _exit(0) } // rien à enregistrer : le panel ne garde aucune donnée
+}
+
 fn main() {
     // variable vide = non définie (pratique dans un fichier .env)
     let var = |k: &str| env::var(k).ok().filter(|v| !v.is_empty());
+    let adresse = var("ECOUTE").unwrap_or("127.0.0.1:8080".into());
+    // HEALTHCHECK (l'image n'a ni curl ni shell) : vivant = le port accepte une connexion,
+    // sans dépendre de Proxmox, pour ne pas redémarrer le conteneur quand un cluster est en panne
+    if env::args().nth(1).as_deref() == Some("--sante") {
+        let cible = adresse.replace("0.0.0.0", "127.0.0.1");
+        let ok = cible.to_socket_addrs().ok().and_then(|mut a| a.next())
+            .is_some_and(|a| TcpStream::connect_timeout(&a, Duration::from_secs(3)).is_ok());
+        std::process::exit(if ok { 0 } else { 1 });
+    }
+    unsafe {
+        signal(15, arreter); // SIGTERM
+        signal(2, arreter); // SIGINT (Ctrl+C)
+    }
     let pves = lire_pve(var);
     if pves.is_empty() {
         eprintln!("{USAGE}");
@@ -577,8 +612,7 @@ fn main() {
     }
     let conf = Conf::lire(var);
     let (noms, apis): (Vec<String>, Vec<Api>) = pves.into_iter().map(|p| client(p, Duration::from_secs(conf.cache))).unzip();
-    // local par défaut : la page montre l'inventaire sans mot de passe
-    let adresse = var("ECOUTE").unwrap_or("127.0.0.1:8080".into());
+    // local par défaut hors Docker : la page montre l'inventaire sans mot de passe
     let ecoute = TcpListener::bind(&adresse).unwrap_or_else(|e| panic!("écoute sur {adresse} : {e}"));
     println!("Panel sur http://{adresse} ({})", noms.join(", "));
     for mut c in ecoute.incoming().flatten() {
@@ -722,12 +756,22 @@ mod tests {
 
     #[test]
     fn clusters() {
+        let fichier_ca = env::temp_dir().join("proxmox-panel-test-ca.pem");
+        std::fs::write(&fichier_ca, "-----BEGIN CERTIFICATE-----\nA\n").unwrap();
+        let chemin = fichier_ca.to_str().unwrap();
         let env = HashMap::from([("PVE_HOST", "a.lan:8006"), ("PVE_TOKEN", "t0"), ("PVE2_HOST", "b.lan"), ("PVE2_TOKEN", "t2"),
-            ("PVE2_NOM", "Labo"), ("PVE2_CA", "/certs/b.pem"), ("PVE2_INSECURE", "1")]);
+            ("PVE2_NOM", "Labo"), ("PVE2_CA_PEM", "-----BEGIN CERTIFICATE-----\\nB\\n"), ("PVE2_INSECURE", "1"),
+            ("PVE3_HOST", "c"), ("PVE3_TOKEN", "t3"), ("PVE3_CA_FILE", chemin)]);
         let p = lire_pve(|k| env.get(k).map(|v| v.to_string()));
+        assert_eq!(p[1].ca.as_deref(), Some("-----BEGIN CERTIFICATE-----\nB\n"), "\\n littéraux convertis");
+        assert_eq!(p[2].ca.as_deref(), Some("-----BEGIN CERTIFICATE-----\nA\n"), "CA lu depuis le fichier");
+        let deux = |k: &str| match k { "PVE_HOST" | "PVE_TOKEN" | "PVE_CA_PEM" => Some("x".into()), "PVE_CA_FILE" => Some(chemin.into()), _ => None };
+        assert!(std::panic::catch_unwind(|| lire_pve(deux)).is_err(), "chemin et contenu à la fois");
+        assert!(std::panic::catch_unwind(|| lire_pve(|k| matches!(k, "PVE_HOST" | "PVE_TOKEN" | "PVE_CA").then(|| "x".into()))).is_err(), "ancien PVE_CA refusé");
+        let p: Vec<Pve> = p.into_iter().take(2).collect();
         assert_eq!(p.iter().map(|p| (p.nom.as_str(), p.host.as_str(), p.token.as_str())).collect::<Vec<_>>(),
             [("a.lan", "a.lan:8006", "t0"), ("Labo", "b.lan", "t2")]);
-        assert!(p[0].ca.is_none() && !p[0].insecure && p[1].ca.as_deref() == Some("/certs/b.pem") && p[1].insecure);
+        assert!(p[0].ca.is_none() && !p[0].insecure && p[1].insecure);
         assert!(std::panic::catch_unwind(|| lire_pve(|k| (k == "PVE3_HOST").then(|| "c".into()))).is_err(), "token manquant");
         assert!(std::panic::catch_unwind(|| Conf::lire(|k| (k == "MASQUER").then(|| "vm".into()))).is_err(), "section inconnue");
         assert_eq!([b"GET / HTTP/1.1".as_slice(), b"GET /1 HTTP/1.1", b"GET /2 HTTP/1.1", b"GET /favicon.ico HTTP/1.1", b"POST / "]

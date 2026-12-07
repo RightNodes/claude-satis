@@ -7,7 +7,7 @@ services:
     restart: unless-stopped
     env_file: .env
     volumes:
-      - ./certs:/certs:ro  # CA des clusters (+ CSS perso éventuel)
+      - ./certs:/certs:ro  # PVE_CA_FILE=/certs/pve.pem (ou PVE_CA_PEM dans .env, sans montage)
     ports:
       - "${PORT:-127.0.0.1:8080}:8080"  # local par défaut : la page n'a pas de mot de passe
     read_only: true
