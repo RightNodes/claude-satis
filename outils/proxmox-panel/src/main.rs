@@ -2,7 +2,8 @@
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::cell::RefCell;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{env, net::TcpListener};
 use ureq::tls::{Certificate, RootCerts, TlsConfig};
 
@@ -24,12 +25,15 @@ Options (variable=défaut) :
   TITRE=Proxmox          titre de la page
   THEME=auto             auto, clair ou sombre
   CSS=                   fichier CSS ajouté après le style intégré, ex. :root{--fond:#fdf6e3}
-  RAFRAICHIR=60          secondes entre deux rechargements de la page
-  SEUIL_CPU=4  SEUIL_MEM=1  SEUIL_DISK=1   ratio alloué/physique rouge au-delà (orange dès 80 %)
+  RAFRAICHIR=10          secondes entre deux mises à jour en direct de la page (Proxmox actualise toutes les 10 s)
+  CACHE=300              secondes de cache des configs VM et sauvegardes (CPU/RAM toujours relus)
+  SEUIL_CPU=2,3,4  SEUIL_MEM=0.8,1  SEUIL_DISK=0.8,1
+                         paliers du ratio alloué/physique : vert sous le 1er, du jaune à l'orange entre,
+                         rouge au-dessus du dernier ; une seule valeur v = paliers 0.8×v,v
   SOUS_UTIL=50           VM allumée sous ce % de RAM utilisée : marquée surdimensionnée
   MASQUER=               sections à cacher, ex. stockage,sauvegardes ; choix :
-                         tuiles,noeuds,overhead,stockage,vms,sauvegardes (moins d'appels API)";
-const SECTIONS: [&str; 6] = ["tuiles", "noeuds", "overhead", "stockage", "vms", "sauvegardes"];
+                         tuiles,noeuds,overhead,stockage,vms,sauvegardes,conseils (moins d'appels API)";
+const SECTIONS: [&str; 7] = ["tuiles", "noeuds", "overhead", "stockage", "vms", "sauvegardes", "conseils"];
 const GIB: f64 = 1073741824.0;
 
 struct Conf {
@@ -37,9 +41,10 @@ struct Conf {
     theme: String,
     css: String,
     rafraichir: u32,
-    cpu: f64,
-    mem: f64,
-    disk: f64,
+    cache: u64,
+    cpu: Vec<f64>,
+    mem: Vec<f64>,
+    disk: Vec<f64>,
     sous_util: f64,
     masquer: Vec<String>,
 }
@@ -49,14 +54,21 @@ impl Conf {
     }
     fn lire(var: impl Fn(&str) -> Option<String>) -> Conf {
         let nb = |k: &str, d: f64| var(k).map_or(d, |v| v.parse().unwrap_or_else(|_| panic!("{k}={v} : nombre attendu")));
+        let paliers = |k: &str, d: &str| {
+            let v = var(k).unwrap_or(d.into());
+            let p: Vec<f64> = v.split(',').map(|x| x.trim().parse().unwrap_or_else(|_| panic!("{k}={v} : nombres séparés par des virgules attendus"))).collect();
+            assert!(p[0] > 0.0 && p.windows(2).all(|w| w[0] < w[1]), "{k}={v} : valeurs positives et croissantes attendues");
+            if p.len() == 1 { vec![0.8 * p[0], p[0]] } else { p }
+        };
         Conf {
             titre: var("TITRE").unwrap_or("Proxmox".into()),
             theme: var("THEME").unwrap_or_default(),
             css: var("CSS").map(|f| std::fs::read_to_string(&f).unwrap_or_else(|e| panic!("CSS {f} : {e}"))).unwrap_or_default(),
-            rafraichir: nb("RAFRAICHIR", 60.0) as u32,
-            cpu: nb("SEUIL_CPU", 4.0),
-            mem: nb("SEUIL_MEM", 1.0),
-            disk: nb("SEUIL_DISK", 1.0),
+            rafraichir: (nb("RAFRAICHIR", 10.0) as u32).max(1),
+            cache: nb("CACHE", 300.0) as u64,
+            cpu: paliers("SEUIL_CPU", "2,3,4"),
+            mem: paliers("SEUIL_MEM", "0.8,1"),
+            disk: paliers("SEUIL_DISK", "0.8,1"),
             sous_util: nb("SOUS_UTIL", 50.0),
             masquer: var("MASQUER").unwrap_or_default().split(',').map(|m| m.trim().to_string()).filter(|m| !m.is_empty())
                 .inspect(|m| assert!(SECTIONS.contains(&m.as_str()), "MASQUER : « {m} » inconnu, choix : {}", SECTIONS.join(",")))
@@ -102,25 +114,55 @@ fn il_y_a(sec: f64) -> String {
     let m = (sec / 60.0).max(0.0) as u64;
     match m { 0..=59 => format!("il y a {m} min"), 60..=2879 => format!("il y a {} h", m / 60), _ => format!("il y a {} j", m / 1440) }
 }
-fn etat(r: f64, seuil: f64) -> &'static str {
-    if r > seuil { "a" } else if r > 0.8 * seuil { "w" } else { "o" }
+// 2 décimales au plus, sans zéros inutiles : 3.2000000000000006 → 3.2
+fn x(v: f64) -> String {
+    format!("{}", (v * 100.0).round() / 100.0)
 }
-fn cellule(alloue: f64, phys: f64, seuil: f64) -> String {
+// palier k sur n : 0 vert, n rouge, entre les deux du jaune vers l'orange → (classe, style)
+fn teinte(k: usize, n: usize) -> (&'static str, String) {
+    match k {
+        0 => ("o", String::new()),
+        _ if k >= n => ("a", String::new()),
+        _ => ("w", format!("--c:hsl({:.0} 95% 45%)", 50.0 - 30.0 * (k - 1) as f64 / (n - 1).max(1) as f64)),
+    }
+}
+fn palier(r: f64, p: &[f64]) -> usize {
+    p.iter().filter(|&&x| r > x).count()
+}
+fn rouge(alloue: f64, phys: f64, p: &[f64]) -> bool {
+    phys > 0.0 && palier(alloue / phys, p) == p.len()
+}
+fn cellule(alloue: f64, phys: f64, p: &[f64]) -> String {
     if phys == 0.0 {
         return "<td>?</td>".into();
     }
     let r = alloue / phys;
-    format!("<td class={} style=--p:{:.0}%>{}{r:.2}×</td>", etat(r, seuil), (r / seuil * 100.0).min(100.0), if r > seuil { "⚠ " } else { "" })
+    let (e, c) = teinte(palier(r, p), p.len());
+    format!("<td class={e} style=\"--p:{:.0}%;{c}\">{}{r:.2}×</td>", (r / p[p.len() - 1] * 100.0).min(100.0), if e == "a" { "⚠ " } else { "" })
 }
-fn tuile(titre: &str, alloue: f64, phys: f64, seuil: f64, detail: &str) -> String {
+fn tuile(titre: &str, alloue: f64, phys: f64, p: &[f64], detail: &str) -> String {
     if phys == 0.0 {
         return format!("<div class=tuile><span>{titre}</span><b>?</b></div>");
     }
-    let r = alloue / phys;
-    let e = etat(r, seuil);
-    let lib = match e { "a" => "⚠ au-dessus du seuil", "w" => "proche du seuil", _ => "✓ sous le seuil" };
-    format!("<div class=tuile><span>{titre}</span><b>{r:.2}×</b><div class=jauge><i class={e} style=width:{:.0}%></i></div>\
-             <small>{detail}<br>{lib} ({seuil}×)</small></div>", (r / seuil * 100.0).min(100.0))
+    let (r, n) = (alloue / phys, p.len());
+    let k = palier(r, p);
+    let (e, c) = teinte(k, n);
+    let lib = match k {
+        0 => format!("✓ sous {}×", x(p[0])),
+        _ if k == n => format!("⚠ au-dessus du seuil ({}×)", x(p[n - 1])),
+        _ => format!("palier {k}/{n} : entre {}× et {}×", x(p[k - 1]), x(p[k])),
+    };
+    format!("<div class=tuile><span>{titre}</span><b>{r:.2}×</b><div class=jauge><i class={e} style=\"width:{:.0}%;{c}\"></i></div>\
+             <small>{detail}<br>{lib}</small></div>", (r / p[n - 1] * 100.0).min(100.0))
+}
+fn legende(nom: &str, p: &[f64]) -> String {
+    let n = p.len();
+    let cases: String = (0..=n).map(|k| {
+        let (e, c) = teinte(k, n);
+        let lib = match k { 0 => format!("≤ {}×", x(p[0])), _ if k == n => format!("&gt; {}×", x(p[n - 1])), _ => format!("{}–{}×", x(p[k - 1]), x(p[k])) };
+        format!("<span class=\"pastille {e}\" style=\"{c}\">{lib}</span>")
+    }).collect();
+    format!("<div class=legende>{nom}{cases}</div>")
 }
 // un stockage partagé n'est compté qu'une fois
 fn cle(st: &Value) -> String {
@@ -148,7 +190,7 @@ fn collecter(api: &dyn Fn(&str) -> Result<Value, String>, c: &Conf) -> Result<St
     let res = api("/cluster/resources")?;
     let res = res.as_array().ok_or("réponse inattendue")?;
     let (mut prov, mut par_vm, mut illisibles) = (HashMap::new(), HashMap::new(), 0);
-    let disques = c.voir("tuiles") || c.voir("stockage") || c.voir("vms");
+    let disques = ["tuiles", "stockage", "vms", "conseils"].iter().any(|x| c.voir(x));
     // templates inclus : leurs disques occupent le stockage
     for g in res.iter().filter(|g| disques && matches!(s(g, "type"), "qemu" | "lxc")) {
         let Ok(conf) = api(&format!("/nodes/{}/{}/{}/config", s(g, "node"), s(g, "type"), g["vmid"])) else {
@@ -168,8 +210,18 @@ fn collecter(api: &dyn Fn(&str) -> Result<Value, String>, c: &Conf) -> Result<St
     let sans_job: Option<HashSet<String>> = sauv.then(|| api("/cluster/backup-info/not-backed-up").ok()).flatten()
         .map(|v| v.as_array().into_iter().flatten().map(|g| g["vmid"].to_string()).collect());
     let taches = if sauv { api("/cluster/tasks").unwrap_or_default() } else { Value::Null };
+    // pics CPU (vCPU) et RAM sur 7 jours des invités allumés, pour des conseils stables ; sans données : pas de conseil
+    let mut pics = HashMap::new();
+    for g in res.iter().filter(|g| c.voir("conseils") && matches!(s(g, "type"), "qemu" | "lxc") && s(g, "status") == "running") {
+        let Ok(rrd) = api(&format!("/nodes/{}/{}/{}/rrddata?timeframe=week&cf=MAX", s(g, "node"), s(g, "type"), g["vmid"])) else { continue };
+        let points = rrd.as_array().into_iter().flatten();
+        let pic = points.fold((0.0f64, 0.0f64), |(cpu, mem), p| (cpu.max(n(p, "cpu") * n(g, "maxcpu")), mem.max(n(p, "mem"))));
+        if pic.1 > 0.0 {
+            pics.insert(g["vmid"].to_string(), pic);
+        }
+    }
     let maintenant = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
-    Ok(rendre(res, &prov, &par_vm, illisibles, sans_job.as_ref(), &taches, maintenant, c))
+    Ok(rendre(res, &prov, &par_vm, &pics, illisibles, sans_job.as_ref(), &taches, maintenant, c))
 }
 
 // v = [threads, vCPU actives, vCPU toutes, RAM physique, RAM actives, RAM toutes]
@@ -178,15 +230,18 @@ fn ligne_over(nom: &str, v: [f64; 6], classe: &str, c: &Conf) -> String {
     format!(
         "<tr{classe}><td>{nom}</td><td>{cr} / {ct} sur {cpu}</td>{}{}<td>{:+}</td>\
          <td>{} / {} sur {}</td>{}{}<td>{:+.0} Gio</td></tr>",
-        cellule(cr, cpu, c.cpu), cellule(ct, cpu, c.cpu), ct - cpu,
-        gib(mr), gib(mt), gib(mem), cellule(mr, mem, c.mem), cellule(mt, mem, c.mem), (mt - mem) / GIB)
+        cellule(cr, cpu, &c.cpu), cellule(ct, cpu, &c.cpu), ct - cpu,
+        gib(mr), gib(mt), gib(mem), cellule(mr, mem, &c.mem), cellule(mt, mem, &c.mem), (mt - mem) / GIB)
 }
 
 // (tuile de synthèse, section) des sauvegardes ; sans_job = None si le droit Sys.Audit sur / manque
-fn sauvegardes(invites: &[&Value], sans_job: Option<&HashSet<String>>, taches: &Value, maintenant: f64) -> (String, String) {
+type Conseils = Vec<(usize, String)>; // (priorité 0 = urgent … 3 = info, texte)
+
+fn sauvegardes(invites: &[&Value], sans_job: Option<&HashSet<String>>, taches: &Value, maintenant: f64) -> (String, String, Conseils) {
 match sans_job {
     None => ("<div class=tuile><span>Sauvegardes</span><b>?</b><small>droit Sys.Audit sur / manquant</small></div>".into(),
-             "<p class=hs>⚠ Sauvegardes illisibles : il manque Sys.Audit sur / (commande pveum acl … --propagate 0).</p>".into()),
+             "<p class=hs>⚠ Sauvegardes illisibles : il manque Sys.Audit sur / (commande pveum acl … --propagate 0).</p>".into(),
+             vec![(1, "Donner Sys.Audit sur / au token (pveum acl modify / … --propagate 0) pour suivre les sauvegardes.".into())]),
     Some(sj) => {
         let manquants: Vec<String> = invites.iter().filter(|g| sj.contains(&g["vmid"].to_string()))
             .map(|g| format!("{} {}", g["vmid"], esc(s(g, "name")))).collect();
@@ -203,7 +258,14 @@ match sans_job {
         }
         let mut derniere: Vec<&Value> = derniere.into_values().collect();
         derniere.sort_by_key(|t| s(t, "node"));
-        let erreur = derniere.iter().any(|t| t["status"].as_str().is_some_and(|x| x != "OK" && !x.starts_with("WARNINGS")));
+        let en_erreur = |t: &&&Value| t["status"].as_str().is_some_and(|x| x != "OK" && !x.starts_with("WARNINGS"));
+        let erreur = derniere.iter().any(|t| en_erreur(&t));
+        let mut conseils: Conseils = derniere.iter().filter(en_erreur).map(|t| (0, format!(
+            "Dernière sauvegarde en erreur sur {} ({}) : ouvrir la tâche dans Proxmox (nœud → Historique des tâches).",
+            esc(s(t, "node")), esc(s(t, "status"))))).collect();
+        if !manquants.is_empty() {
+            conseils.push((1, format!("Ajouter à un job de sauvegarde (Datacenter → Sauvegarde) : {}.", manquants.join(", "))));
+        }
         let (ok, total) = (invites.len() - manquants.len(), invites.len());
         let (e, lib) = match (manquants.len(), erreur) {
             (0, false) => ("o", "✓ tout est couvert".to_string()),
@@ -228,19 +290,20 @@ match sans_job {
         } else {
             resume + "<div class=boite><table><tr><th>Nœud</th><th>Dernière sauvegarde</th><th>Durée</th><th>Résultat</th></tr>" + &lignes + "</table></div>"
         };
-        (tuile, section)
+        (tuile, section, conseils)
     }
 }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn rendre(res: &[Value], prov: &HashMap<String, f64>, par_vm: &HashMap<String, f64>, illisibles: usize,
+fn rendre(res: &[Value], prov: &HashMap<String, f64>, par_vm: &HashMap<String, f64>, pics: &HashMap<String, (f64, f64)>, illisibles: usize,
           sans_job: Option<&HashSet<String>>, taches: &Value, maintenant: f64, c: &Conf) -> String {
     let invites: Vec<&Value> = res.iter()
         .filter(|g| matches!(s(g, "type"), "qemu" | "lxc") && n(g, "template") == 0.0).collect();
     let mut noeuds: Vec<&Value> = res.iter().filter(|r| s(r, "type") == "node").collect();
     noeuds.sort_by_key(|r| s(r, "node"));
     let (mut lignes_base, mut lignes_over, mut tot) = (String::new(), String::new(), [0.0; 6]);
+    let mut conseils = Conseils::new();
     let plusieurs = noeuds.len() > 1;
     for nd in noeuds {
         let gs: Vec<&Value> = invites.iter().copied().filter(|g| s(g, "node") == s(nd, "node")).collect();
@@ -253,6 +316,25 @@ fn rendre(res: &[Value], prov: &HashMap<String, f64>, par_vm: &HashMap<String, f
             esc(s(nd, "node")), if en_ligne { "✓ en ligne".into() } else { format!("<span class=hs>⚠ {}</span>", esc(s(nd, "status"))) },
             gs.len(), n(nd, "cpu") * 100.0, gib(mem), gib(n(nd, "mem")), if mem > 0.0 { n(nd, "mem") / mem * 100.0 } else { 0.0 });
         lignes_over += &ligne_over(&esc(s(nd, "node")), v, "", c);
+        let nom = esc(s(nd, "node"));
+        if !en_ligne {
+            conseils.push((0, format!("Nœud {nom} hors ligne ({}) : ses VM/CT ne tournent pas.", esc(s(nd, "status")))));
+        }
+        let [_, cr, ct, _, mr, mt] = v;
+        let seuil = |p: &[f64]| x(p[p.len() - 1]);
+        if rouge(mr, mem, &c.mem) {
+            conseils.push((0, format!("Nœud {nom} : les VM/CT allumées ont déjà {} de RAM pour {} physiques ({:.2}×, seuil {}×) : \
+                risque de swap ou de VM arrêtées. Réduire les VM surdimensionnées ou en migrer.", gib(mr), gib(mem), mr / mem, seuil(&c.mem))));
+        } else if rouge(mt, mem, &c.mem) {
+            conseils.push((1, format!("Nœud {nom} : {} de RAM allouée pour {} physiques ({:.2}×, seuil {}×). Si toutes les VM/CT démarrent : \
+                {:+.0} Gio par rapport à la RAM physique. Réduire les VM surdimensionnées ou supprimer les VM éteintes inutiles.",
+                gib(mt), gib(mem), mt / mem, seuil(&c.mem), (mt - mem) / GIB)));
+        }
+        if rouge(cr, cpu, &c.cpu) || rouge(ct, cpu, &c.cpu) {
+            let (a, quoi) = if rouge(cr, cpu, &c.cpu) { (cr, "allumées") } else { (ct, "toutes VM/CT") };
+            conseils.push((1, format!("Nœud {nom} : {a} vCPU ({quoi}) pour {cpu} threads ({:.2}×, seuil {}×) : lenteurs possibles quand \
+                plusieurs VM calculent en même temps. Réduire les vCPU des VM peu chargées.", a / cpu, seuil(&c.cpu))));
+        }
         tot.iter_mut().zip(v).for_each(|(t, x)| *t += x);
     }
     if plusieurs {
@@ -274,6 +356,25 @@ fn rendre(res: &[Value], prov: &HashMap<String, f64>, par_vm: &HashMap<String, f
             format!("<td>—</td><td>{}</td><td>—</td><td>—</td>", gib(mm))
         };
         let id = g["vmid"].to_string();
+        let nom = format!("{} {}", g["vmid"], esc(s(g, "name")));
+        if let Some(&(pic_cpu, pic_mem)) = pics.get(&id).filter(|_| actif) {
+            // cible : pic de RAM à ~70 %, pic de vCPU + 25 % ; seulement si le gain est net
+            let mut a = vec![];
+            let cible = (pic_mem / 0.7 / GIB).ceil().max(1.0);
+            if pic_mem / mm * 100.0 < c.sous_util && cible * GIB < mm {
+                a.push(format!("RAM {} au plus sur {} → environ {cible} Gio", gib(pic_mem), gib(mm)));
+            }
+            let vc = (pic_cpu * 1.25).ceil().max(1.0);
+            if vc <= n(g, "maxcpu") / 2.0 {
+                a.push(format!("vCPU {pic_cpu:.1} au plus sur {} → {vc}", n(g, "maxcpu")));
+            }
+            if !a.is_empty() {
+                conseils.push((2, format!("Réduire {nom} : {}.", a.join(" ; "))));
+            }
+        } else if s(g, "status") == "stopped" {
+            conseils.push((3, format!("{nom} est éteinte mais réserve {} de RAM{} : la supprimer (après sauvegarde) si elle ne sert plus.",
+                gib(mm), par_vm.get(&id).map_or(String::new(), |&d| format!(" et {} de disque", gib(d))))));
+        }
         let sauv = match sans_job {
             _ if !c.voir("sauvegardes") => "",
             None => "<td>?</td>",
@@ -305,20 +406,32 @@ fn rendre(res: &[Value], prov: &HashMap<String, f64>, par_vm: &HashMap<String, f
         lignes_s += &format!(
             "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td>{}<td>{:+.0} Gio</td><td>{} ({:.0}%)</td></tr>",
             esc(s(st, "storage")), if n(st, "shared") > 0.0 { "partagé".into() } else { esc(s(st, "node")) },
-            esc(s(st, "plugintype")), gib(p), gib(total), cellule(p, total, c.disk), (p - total) / GIB,
+            esc(s(st, "plugintype")), gib(p), gib(total), cellule(p, total, &c.disk), (p - total) / GIB,
             gib(utilise), if total > 0.0 { utilise / total * 100.0 } else { 0.0 });
+        let nom = esc(s(st, "storage"));
+        if total > 0.0 && utilise / total > 0.85 {
+            conseils.push((0, format!("Stockage {nom} rempli à {:.0} % : libérer de la place ou l'agrandir.", utilise / total * 100.0)));
+        }
+        if rouge(p, total, &c.disk) {
+            conseils.push((1, format!("Stockage {nom} : {} provisionnés pour {} ({:.2}×). Possible en thin provisioning, mais il saturera \
+                si les disques se remplissent ; utilisé aujourd'hui : {:.0} %.", gib(p), gib(total), p / total, utilise / total * 100.0)));
+        }
     }
     let alerte = if illisibles > 0 {
         format!("<p class=hs>⚠ Config illisible pour {illisibles} VM/CT : disque sous-estimé (droit VM.Audit manquant ?).</p>")
     } else { String::new() };
 
-    let (tuile_sauv, sauvegardes) = if c.voir("sauvegardes") { sauvegardes(&invites, sans_job, taches, maintenant) } else { Default::default() };
+    let (tuile_sauv, sauvegardes, cs) = if c.voir("sauvegardes") { sauvegardes(&invites, sans_job, taches, maintenant) } else { Default::default() };
+    conseils.extend(cs);
+    conseils.sort_by_key(|(p, _)| *p);
+    let liste: String = conseils.iter().map(|(p, t)| format!("<li><span class={}>{}</span> {t}</li>",
+        ["hs", "hs", "sd", "doux"][*p], ["⚠", "⚠", "▼", "•"][*p])).collect();
     let [cpu, _, ct, mem, _, mt] = tot;
-    let tuiles = tuile("vCPU", ct, cpu, c.cpu, &format!("{ct} vCPU sur {cpu} threads"))
-        + &tuile("RAM", mt, mem, c.mem, &format!("{} sur {}", gib(mt), gib(mem)))
-        + &tuile("Disque", disque_tot[0], disque_tot[1], c.disk, &format!("{} sur {}", gib(disque_tot[0]), gib(disque_tot[1])))
+    let tuiles = tuile("vCPU", ct, cpu, &c.cpu, &format!("{ct} vCPU sur {cpu} threads"))
+        + &tuile("RAM", mt, mem, &c.mem, &format!("{} sur {}", gib(mt), gib(mem)))
+        + &tuile("Disque", disque_tot[0], disque_tot[1], &c.disk, &format!("{} sur {}", gib(disque_tot[0]), gib(disque_tot[1])))
         + &tuile_sauv;
-    let (scpu, smem, sdisk, sous) = (c.cpu, c.mem, c.disk, c.sous_util);
+    let (lcpu, lmem, ldisk, sous) = (legende("vCPU", &c.cpu), legende("RAM", &c.mem), legende("Disque", &c.disk), c.sous_util);
     let th_sauv = if c.voir("sauvegardes") { "<th>Sauvegarde</th>" } else { "" };
     let mut corps = String::new();
     if c.voir("tuiles") { corps += &format!("<div class=tuiles>{tuiles}</div>"); }
@@ -328,12 +441,12 @@ fn rendre(res: &[Value], prov: &HashMap<String, f64>, par_vm: &HashMap<String, f
 <th>RAM physique</th><th>RAM utilisée</th></tr>{lignes_base}</table></div>"#); }
     if c.voir("overhead") { corps += &format!(r#"
 <h2>Overhead — alloué vs physique</h2>
-<p>« actives » = VM/CT allumées, « toutes » = y compris éteintes. Dépassement = toutes − physique (négatif = marge).
-Seuils : CPU {scpu}×, RAM {smem}× ; orange dès 80 % du seuil.</p>
+<p>Ratio = alloué ÷ physique (1× = autant d'alloué que de physique). « actives » = VM/CT allumées, « toutes » = y compris éteintes.
+Dépassement = toutes − physique (négatif = marge).</p>{lcpu}{lmem}
 <div class=boite><table><tr><th>Nœud</th><th>vCPU actives / toutes sur threads</th><th>Ratio actives</th><th>Ratio toutes</th><th>Dépassement vCPU</th>
 <th>RAM actives / toutes sur physique</th><th>Ratio actives</th><th>Ratio toutes</th><th>Dépassement RAM</th></tr>{lignes_over}</table></div>"#); }
     if c.voir("stockage") { corps += &format!(r#"
-<h2>Stockage — provisionné vs capacité</h2><p>Disques des VM/CT, templates compris. Seuil : {sdisk}×.</p>
+<h2>Stockage — provisionné vs capacité</h2><p>Disques des VM/CT, templates compris.</p>{ldisk}
 <div class=boite><table><tr><th>Stockage</th><th>Nœud</th><th>Type</th><th>Provisionné</th>
 <th>Capacité</th><th>Ratio</th><th>Dépassement</th><th>Réellement utilisé</th></tr>{lignes_s}</table></div>"#); }
     if c.voir("vms") { corps += &format!(r#"
@@ -343,6 +456,11 @@ Seuils : CPU {scpu}×, RAM {smem}× ; orange dès 80 % du seuil.</p>
 <div class=boite><table><tr><th>VM/CT</th><th>Type</th><th>Nœud</th><th>Statut</th><th>vCPU</th><th>CPU utilisé (vCPU)</th>
 <th>RAM allouée</th><th>RAM utilisée</th><th>RAM inutilisée</th><th>Disque provisionné</th><th>Disque utilisé</th>{th_sauv}<th></th></tr>{lignes_vm}</table></div>"#); }
     if c.voir("sauvegardes") { corps += &format!("\n<h2>Sauvegardes</h2>{sauvegardes}"); }
+    if c.voir("conseils") {
+        corps += &if liste.is_empty() { "\n<h2>Conseils</h2><p>✓ Rien à signaler.</p>".to_string() } else { format!("\n<h2>Conseils</h2>\
+            <p>Du plus urgent au moins urgent. Réductions calculées sur les pics des 7 derniers jours (RAM visée : pic à 70 %, vCPU : pic + 25 %).</p>\
+            <div class=boite><ul class=conseils>{liste}</ul></div>") };
+    }
     corps
 }
 
@@ -361,7 +479,7 @@ fn page(c: &Conf, nav: &str, corps: &str) -> String {
     // THEME = thème par défaut ; le bouton de la page le remplace (mémorisé dans le navigateur)
     let theme = match c.theme.as_str() { "clair" => "clair", "sombre" => "sombre", _ => "auto" };
     let (titre, css, rafraichir) = (esc(&c.titre), &c.css, c.rafraichir);
-    format!(r#"<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8"><meta http-equiv="refresh" content="{rafraichir}">
+    format!(r#"<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8"><noscript><meta http-equiv="refresh" content="{rafraichir}"></noscript>
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>{titre} — sur-provisionnement</title>
 <script>document.documentElement.dataset.theme=localStorage.theme||"{theme}"</script><style>
 :root{{--fond:#f6f6f4;--carte:#fff;--trait:#e7e7e7;--txt:#1d1d1d;--doux:#6b6b6b;--sd:#9a6700}}
@@ -381,22 +499,49 @@ table{{border-collapse:collapse;width:100%}}td,th{{border-bottom:1px solid var(-
 td:first-child,th:first-child{{text-align:left}}th{{font-weight:500;color:var(--doux)}}tr:last-child td{{border-bottom:0}}
 td[style]{{background-image:linear-gradient(90deg,var(--c) var(--p),transparent 0);background-size:100% 3px;background-repeat:no-repeat;background-position:bottom}}
 td.a{{background-color:color-mix(in srgb,#dc3c3d 18%,transparent);font-weight:600}}.t td{{font-weight:600;border-top:2px solid var(--doux)}}.hs{{color:#dc3c3d}}
-.sd{{color:var(--sd)}}
+.sd{{color:var(--sd)}}.doux{{color:var(--doux)}}#vivant{{color:#0aac23}}#vivant.hs{{color:#dc3c3d}}
+.legende{{margin:.3rem 0;color:var(--doux)}}.pastille{{display:inline-block;margin-left:.4rem;padding:.05rem .5rem;border-radius:6px;color:var(--txt);
+background:color-mix(in srgb,var(--c) 20%,transparent);border-left:3px solid var(--c)}}
+.conseils{{margin:0;padding:.6rem 1rem .6rem 1rem;list-style:none}}.conseils li{{padding:.3rem 0;border-bottom:1px solid var(--trait)}}.conseils li:last-child{{border:0}}
 {css}</style></head><body>
 <header><h1>{titre} — sur-provisionnement</h1>{nav}<button id=theme type=button aria-label="Changer de thème"></button></header>
-<p>VM/CT allumées et éteintes, hors templates. Rafraîchi toutes les {rafraichir} s.</p>
-{corps}
+<p>VM/CT allumées et éteintes, hors templates. <span id=vivant>● en direct</span></p>
+<main id=contenu>{corps}</main>
 <script>
 const r=document.documentElement,b=document.getElementById("theme"),nom={{auto:"Thème : auto",clair:"Thème : clair",sombre:"Thème : sombre"}};
 const maj=()=>b.textContent=nom[r.dataset.theme]||nom.auto;
 b.onclick=()=>{{r.dataset.theme=localStorage.theme={{auto:"clair",clair:"sombre"}}[r.dataset.theme]||"auto";maj()}};maj();
+// en direct : recharge seulement le contenu (pas de clignotement, garde le défilement), une requête à la fois
+const v=document.getElementById("vivant");let t=Date.now(),ok=true;
+const tic=()=>{{v.className=ok?"":"hs";v.textContent=ok?`● en direct · mis à jour il y a ${{Math.round((Date.now()-t)/1000)}} s`:"⚠ panel injoignable, nouvel essai…"}};
+async function suivre(){{try{{const p=new DOMParser().parseFromString(await (await fetch(location.pathname,{{cache:"no-store"}})).text(),"text/html");
+document.getElementById("contenu").replaceWith(p.getElementById("contenu"));t=Date.now();ok=true}}catch(e){{ok=false}}tic();setTimeout(suivre,{rafraichir}000)}}
+setTimeout(suivre,{rafraichir}000);setInterval(tic,1000);tic();
 </script>
 </body></html>"#)
 }
 
 type Api = Box<dyn Fn(&str) -> Result<Value, String>>;
 
-fn client(p: Pve) -> (String, Api) {
+// seules les ressources (CPU/RAM en direct) sont relues à chaque mise à jour ; configs et sauvegardes changent rarement
+fn avec_cache(api: impl Fn(&str) -> Result<Value, String>, duree: Duration) -> impl Fn(&str) -> Result<Value, String> {
+    let cache: RefCell<HashMap<String, (Instant, Value)>> = RefCell::default();
+    move |chemin| {
+        if chemin == "/cluster/resources" {
+            return api(chemin);
+        }
+        if let Some((t, v)) = cache.borrow().get(chemin) {
+            if t.elapsed() < duree {
+                return Ok(v.clone());
+            }
+        }
+        let v = api(chemin)?;
+        cache.borrow_mut().insert(chemin.to_string(), (Instant::now(), v.clone()));
+        Ok(v)
+    }
+}
+
+fn client(p: Pve, cache: Duration) -> (String, Api) {
     let mut tls = TlsConfig::builder();
     if let Some(chemin) = &p.ca {
         let pem = std::fs::read(chemin).unwrap_or_else(|e| panic!("{} : CA {chemin} illisible : {e}", p.nom));
@@ -408,12 +553,12 @@ fn client(p: Pve) -> (String, Api) {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .tls_config(tls.build()).timeout_global(Some(Duration::from_secs(15))).build().into();
     let (host, auth) = (p.host, format!("PVEAPIToken={}", p.token));
-    (p.nom, Box::new(move |chemin: &str| {
+    (p.nom, Box::new(avec_cache(move |chemin: &str| {
         let mut r = agent.get(&format!("https://{host}/api2/json{chemin}"))
             .header("Authorization", &auth).call().map_err(|e| e.to_string())?;
         let v: Value = r.body_mut().read_json().map_err(|e| e.to_string())?;
         Ok(v["data"].clone())
-    }))
+    }, cache)))
 }
 
 // "GET /2 HTTP/1.1…" → Some(2) ; "/" → premier cluster ; hors liste → None
@@ -431,7 +576,7 @@ fn main() {
         std::process::exit(1);
     }
     let conf = Conf::lire(var);
-    let (noms, apis): (Vec<String>, Vec<Api>) = pves.into_iter().map(client).unzip();
+    let (noms, apis): (Vec<String>, Vec<Api>) = pves.into_iter().map(|p| client(p, Duration::from_secs(conf.cache))).unzip();
     // local par défaut : la page montre l'inventaire sans mot de passe
     let adresse = var("ECOUTE").unwrap_or("127.0.0.1:8080".into());
     let ecoute = TcpListener::bind(&adresse).unwrap_or_else(|e| panic!("écoute sur {adresse} : {e}"));
@@ -480,6 +625,7 @@ mod tests {
                     "ide2":"local:iso/debian.iso,media=cdrom,size=600M","net0":"virtio=AA:BB,bridge=vmbr0","cores":16}),
                 "/nodes/pve1/lxc/101/config" => json!({"rootfs":"nfs:101/vm-101-disk-0.raw,size=10G","mp0":"/srv/data,mp=/data"}),
                 "/nodes/pve1/qemu/102/config" => json!({"scsi0":"nfs:base-102-disk-0,size=10240M"}), // template : compte pour le disque
+                "/nodes/pve1/qemu/100/rrddata?timeframe=week&cf=MAX" => json!([{"cpu":0.1,"mem":4.0*g},{"cpu":0.3,"mem":9.0*g},{}]),
                 "/cluster/backup-info/not-backed-up" => json!([{"vmid":101,"type":"lxc","name":"db"},{"vmid":102,"type":"qemu"}]),
                 "/cluster/tasks" => json!([
                     {"type":"vzdump","node":"pve1","starttime":1000,"endtime":1600,"status":"OK"},
@@ -493,7 +639,7 @@ mod tests {
         let page = page(&defaut, &nav(&["pve1".into(), "labo".into()], 0), &collecter(&api, &defaut).unwrap());
         if let Ok(f) = env::var("APERCU") { std::fs::write(f, &page).unwrap(); }
         assert!(page.contains("<a href=/ aria-current=page>pve1</a><a href=/1>labo</a>"));
-        assert_eq!(appels.borrow().len(), 6); // resources + 3 configs + 2 sauvegardes
+        assert_eq!(appels.borrow().len(), 7); // resources + 3 configs + 2 sauvegardes + historique de la VM allumée
         assert!(page.contains("16 / 40 sur 8"));
         for r in ["2.00×", "5.00×", "0.75×", "1.25×", "1.20×", "0.20×"] { assert!(page.contains(r), "{r}"); }
         // dépassements : pve1, puis la ligne Cluster (pve2 vide ajoute 8 threads et 32 Gio), puis le stockage
@@ -517,12 +663,25 @@ mod tests {
         assert_eq!(page.matches("✓ OK").count(), 1);
         assert_eq!(page.matches("⚠ job errors").count(), 1, "seule la dernière tâche de chaque nœud");
         assert!(page.contains("<td>10 min</td>") && page.contains("<td>1 min</td>"));
-        assert!(page.contains("localStorage.theme||\"auto\"") && page.contains("content=\"60\""));
+        assert!(page.contains("localStorage.theme||\"auto\"") && page.contains("content=\"10\"") && page.contains("<main id=contenu>"));
         assert!(page.contains("<b>1/2</b>") && page.contains("⚠ 1 sans job"), "tuile sauvegardes : 101 db sans job");
+        // paliers par défaut CPU 2,3,4 : 2× vert, 2.5× (Cluster toutes) 1er palier intermédiaire, 5× rouge
+        assert!(page.contains("<td class=o style=\"--p:50%;\">2.00×") && page.contains("<td class=w style=\"--p:62%;--c:hsl(50 95% 45%)\">2.50×"));
+        assert!(page.contains("palier 1/3 : entre 2× et 3×"), "tuile vCPU 2.5×");
+        // conseils, du plus urgent au moins urgent
+        let conseils: Vec<&str> = page.split("<li>").skip(1).collect();
+        assert_eq!(conseils.len(), 7);
+        for (i, debut) in ["<span class=hs>⚠</span> Dernière sauvegarde en erreur sur pve2", "<span class=hs>⚠</span> Nœud pve1 : 40 Gio",
+            "<span class=hs>⚠</span> Nœud pve1 : 40 vCPU", "<span class=hs>⚠</span> Stockage local-lvm : 120 Gio",
+            "<span class=hs>⚠</span> Ajouter à un job de sauvegarde (Datacenter → Sauvegarde) : 101 db.",
+            "<span class=sd>▼</span> Réduire 100 web : RAM 9 Gio au plus sur 24 Gio → environ 13 Gio ; vCPU 4.8 au plus sur 16 → 6.",
+            "<span class=doux>•</span> 101 db est éteinte mais réserve 16 Gio de RAM et 10 Gio de disque"].iter().enumerate() {
+            assert!(conseils[i].starts_with(debut), "{i} : {}", conseils[i]);
+        }
 
         // un seul nœud : pas de ligne Cluster en doublon
         let seul: Vec<Value> = res.as_array().unwrap().iter().filter(|r| r["node"] != "pve2").cloned().collect();
-        assert!(!rendre(&seul, &HashMap::new(), &HashMap::new(), 0, None, &Value::Null, 0.0, &defaut).contains("Cluster"));
+        assert!(!rendre(&seul, &HashMap::new(), &HashMap::new(), &HashMap::new(), 0, None, &Value::Null, 0.0, &defaut).contains("Cluster"));
 
         let refus = |c: &str| if c == "/cluster/resources" { Ok(res.clone()) } else { Err("403".to_string()) };
         let page = collecter(&refus, &defaut).unwrap();
@@ -533,18 +692,32 @@ mod tests {
         let page = super::page(&perso, "", &collecter(&api, &perso).unwrap());
         assert!(page.contains("<h1>Labo &lt;1&gt; — sur-provisionnement") && page.contains("content=\"30\""));
         assert!(page.contains("localStorage.theme||\"sombre\""), "thème sombre par défaut");
-        assert!(page.contains("CPU 6×") && page.matches("<td class=a").count() == 2, "5× passe sous le seuil 6×");
+        assert!(page.contains("&gt; 6×</span>") && page.matches("<td class=a").count() == 2, "5× passe sous le seuil 6×");
 
         // MASQUER : sections absentes et appels API économisés
         appels.borrow_mut().clear();
-        let peu = Conf::lire(|k| (k == "MASQUER").then(|| " tuiles,stockage, vms,sauvegardes".into()));
+        let peu = Conf::lire(|k| (k == "MASQUER").then(|| " tuiles,stockage, vms,sauvegardes,conseils".into()));
         let corps = collecter(&api, &peu).unwrap();
         assert_eq!(*appels.borrow(), ["/cluster/resources"]);
         assert!(corps.contains("Nœuds — base") && corps.contains("Overhead"));
-        for absent in ["tuile", "Stockage", "VM/CT —", "Sauvegarde"] { assert!(!corps.contains(absent), "{absent}"); }
+        for absent in ["tuile", "Stockage", "VM/CT —", "Sauvegarde", "Conseils"] { assert!(!corps.contains(absent), "{absent}"); }
         let sans_sauv = Conf::lire(|k| (k == "MASQUER").then(|| "sauvegardes".into()));
         let corps = collecter(&api, &sans_sauv).unwrap();
         assert!(corps.contains("VM/CT —") && !corps.contains("Sauvegarde") && !corps.contains("job"));
+    }
+
+    #[test]
+    fn cache() {
+        let nb = std::cell::Cell::new(0);
+        let api = avec_cache(|_: &str| { nb.set(nb.get() + 1); Ok(Value::Null) }, Duration::from_secs(60));
+        for c in ["/cluster/resources", "/cluster/resources", "/nodes/a/qemu/1/config", "/nodes/a/qemu/1/config"] { api(c).unwrap(); }
+        assert_eq!(nb.get(), 3, "ressources relues à chaque fois, config une seule fois");
+        let sans = avec_cache(|_: &str| Err::<Value, _>("403".to_string()), Duration::from_secs(60));
+        assert!(sans("/x").is_err() && sans("/x").is_err(), "erreurs jamais mises en cache");
+        let p = Conf::lire(|k| (k == "SEUIL_CPU").then(|| "1, 1.2, 2, 3, 4".into())).cpu;
+        assert_eq!(p, [1.0, 1.2, 2.0, 3.0, 4.0]);
+        assert_eq!((0..=5).map(|k| teinte(k, 5).0).collect::<String>(), "owwwwa");
+        assert!(std::panic::catch_unwind(|| Conf::lire(|k| (k == "SEUIL_MEM").then(|| "1,0.8".into()))).is_err(), "paliers décroissants");
     }
 
     #[test]

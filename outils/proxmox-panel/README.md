@@ -31,9 +31,11 @@ Tout se règle dans `.env` (détails dans `.env.exemple`) :
 | `PVE_HOST`, `PVE_TOKEN` | — | cluster principal (obligatoire) |
 | `PVE_CA`, `PVE_INSECURE`, `PVE_NOM` | —, —, l'hôte | certificat, vérif TLS coupée si `1`, nom de l'onglet |
 | `PVE1_…` à `PVE99_…` | — | clusters en plus, mêmes 5 variables |
-| `TITRE`, `THEME`, `CSS`, `RAFRAICHIR` | Proxmox, auto, —, 60 | apparence |
-| `MASQUER` | — | sections à cacher : `tuiles,noeuds,overhead,stockage,vms,sauvegardes` |
-| `SEUIL_CPU`, `SEUIL_MEM`, `SEUIL_DISK`, `SOUS_UTIL` | 4, 1, 1, 50 | seuils d'alerte |
+| `TITRE`, `THEME`, `CSS` | Proxmox, auto, — | apparence |
+| `RAFRAICHIR`, `CACHE` | 10, 300 | secondes : mise à jour en direct, cache des configs et sauvegardes |
+| `MASQUER` | — | sections à cacher : `tuiles,noeuds,overhead,stockage,vms,sauvegardes,conseils` |
+| `SEUIL_CPU`, `SEUIL_MEM`, `SEUIL_DISK` | 2,3,4 · 0.8,1 · 0.8,1 | paliers du ratio alloué ÷ physique, autant que voulu (ex. `1,1.2,2,3,4`) |
+| `SOUS_UTIL` | 50 | % de RAM utilisée sous lequel une VM est surdimensionnée |
 | `PORT` | 127.0.0.1:8080 | compose seulement ; `0.0.0.0:8080` ouvre au réseau (pas de mot de passe) |
 
 Une erreur de configuration (token manquant, section inconnue, CA illisible) arrête le conteneur
