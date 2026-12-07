@@ -4,7 +4,7 @@
 #   PVE_HOST=pve.lan:8006
 #   PVE_TOKEN=panel@pve!lecture=<uuid>
 #   PVE_CA=/etc/pve-root-ca.pem
-# + options facultatives (TITRE, THEME, CSS, SEUIL_*…) : voir proxmox-panel.env.exemple
+# Plusieurs clusters (PVE2_HOST…), sections, apparence, seuils : voir .env.exemple
 { pkgs, lib, ... }:
 let
   panel = pkgs.rustPlatform.buildRustPackage {

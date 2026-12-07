@@ -9,6 +9,8 @@ use ureq::tls::{Certificate, RootCerts, TlsConfig};
 const USAGE: &str = "\
   PVE_HOST=pve.lan:8006 PVE_TOKEN='panel@pve!lecture=<uuid>' PVE_CA=pve-root-ca.pem proxmox-panel
   puis ouvrir http://127.0.0.1:8080
+Plusieurs clusters : PVE1_HOST, PVE1_TOKEN, PVE2_HOST… (jusqu'à PVE99), un onglet chacun.
+  Par cluster : _HOST, _TOKEN, _CA, _INSECURE, _NOM (nom de l'onglet, défaut : l'hôte).
 Token en lecture seule, droits minimaux (en root sur un nœud) :
   pveum role add PanelLecture --privs \"Sys.Audit VM.Audit Datastore.Audit\"
   pveum user add panel@pve          # sans mot de passe : ne peut pas se connecter
@@ -16,6 +18,7 @@ Token en lecture seule, droits minimaux (en root sur un nœud) :
   pveum acl modify / --users panel@pve --roles PanelLecture --propagate 0   # sauvegardes
   pveum user token add panel@pve lecture --privsep 0
 PVE_CA : copie de /etc/pve/pve-root-ca.pem. PVE_INSECURE=1 coupe la vérification TLS (déconseillé).
+Une variable vide compte comme absente.
 Options (variable=défaut) :
   ECOUTE=127.0.0.1:8080  adresse d'écoute ; 0.0.0.0 expose la page (sans mot de passe) au réseau
   TITRE=Proxmox          titre de la page
@@ -23,7 +26,10 @@ Options (variable=défaut) :
   CSS=                   fichier CSS ajouté après le style intégré, ex. :root{--fond:#fdf6e3}
   RAFRAICHIR=60          secondes entre deux rechargements de la page
   SEUIL_CPU=4  SEUIL_MEM=1  SEUIL_DISK=1   ratio alloué/physique rouge au-delà (orange dès 80 %)
-  SOUS_UTIL=50           VM allumée sous ce % de RAM utilisée : marquée surdimensionnée";
+  SOUS_UTIL=50           VM allumée sous ce % de RAM utilisée : marquée surdimensionnée
+  MASQUER=               sections à cacher, ex. stockage,sauvegardes ; choix :
+                         tuiles,noeuds,overhead,stockage,vms,sauvegardes (moins d'appels API)";
+const SECTIONS: [&str; 6] = ["tuiles", "noeuds", "overhead", "stockage", "vms", "sauvegardes"];
 const GIB: f64 = 1073741824.0;
 
 struct Conf {
@@ -35,8 +41,12 @@ struct Conf {
     mem: f64,
     disk: f64,
     sous_util: f64,
+    masquer: Vec<String>,
 }
 impl Conf {
+    fn voir(&self, section: &str) -> bool {
+        !self.masquer.iter().any(|m| m == section)
+    }
     fn lire(var: impl Fn(&str) -> Option<String>) -> Conf {
         let nb = |k: &str, d: f64| var(k).map_or(d, |v| v.parse().unwrap_or_else(|_| panic!("{k}={v} : nombre attendu")));
         Conf {
@@ -48,8 +58,32 @@ impl Conf {
             mem: nb("SEUIL_MEM", 1.0),
             disk: nb("SEUIL_DISK", 1.0),
             sous_util: nb("SOUS_UTIL", 50.0),
+            masquer: var("MASQUER").unwrap_or_default().split(',').map(|m| m.trim().to_string()).filter(|m| !m.is_empty())
+                .inspect(|m| assert!(SECTIONS.contains(&m.as_str()), "MASQUER : « {m} » inconnu, choix : {}", SECTIONS.join(",")))
+                .collect(),
         }
     }
+}
+
+struct Pve {
+    nom: String,
+    host: String,
+    token: String,
+    ca: Option<String>,
+    insecure: bool,
+}
+// PVE_* puis PVE1_* … PVE99_* ; les trous sont permis (commenter PVE3_HOST retire ce cluster)
+fn lire_pve(var: impl Fn(&str) -> Option<String>) -> Vec<Pve> {
+    std::iter::once("PVE".to_string()).chain((1..100).map(|i| format!("PVE{i}"))).filter_map(|p| {
+        let host = var(&format!("{p}_HOST"))?;
+        Some(Pve {
+            nom: var(&format!("{p}_NOM")).unwrap_or_else(|| host.split(':').next().unwrap_or_default().to_string()),
+            token: var(&format!("{p}_TOKEN")).unwrap_or_else(|| panic!("{p}_HOST défini sans {p}_TOKEN")),
+            ca: var(&format!("{p}_CA")),
+            insecure: var(&format!("{p}_INSECURE")).as_deref() == Some("1"),
+            host,
+        })
+    }).collect()
 }
 
 fn n(v: &Value, k: &str) -> f64 {
@@ -114,8 +148,9 @@ fn collecter(api: &dyn Fn(&str) -> Result<Value, String>, c: &Conf) -> Result<St
     let res = api("/cluster/resources")?;
     let res = res.as_array().ok_or("réponse inattendue")?;
     let (mut prov, mut par_vm, mut illisibles) = (HashMap::new(), HashMap::new(), 0);
+    let disques = c.voir("tuiles") || c.voir("stockage") || c.voir("vms");
     // templates inclus : leurs disques occupent le stockage
-    for g in res.iter().filter(|g| matches!(s(g, "type"), "qemu" | "lxc")) {
+    for g in res.iter().filter(|g| disques && matches!(s(g, "type"), "qemu" | "lxc")) {
         let Ok(conf) = api(&format!("/nodes/{}/{}/{}/config", s(g, "node"), s(g, "type"), g["vmid"])) else {
             illisibles += 1;
             continue;
@@ -129,9 +164,10 @@ fn collecter(api: &dyn Fn(&str) -> Result<Value, String>, c: &Conf) -> Result<St
         }
     }
     // sauvegardes : Sys.Audit sur / ; sans ce droit la section le dit au lieu de bloquer la page
-    let sans_job: Option<HashSet<String>> = api("/cluster/backup-info/not-backed-up").ok()
+    let sauv = c.voir("sauvegardes");
+    let sans_job: Option<HashSet<String>> = sauv.then(|| api("/cluster/backup-info/not-backed-up").ok()).flatten()
         .map(|v| v.as_array().into_iter().flatten().map(|g| g["vmid"].to_string()).collect());
-    let taches = api("/cluster/tasks").unwrap_or_default();
+    let taches = if sauv { api("/cluster/tasks").unwrap_or_default() } else { Value::Null };
     let maintenant = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
     Ok(rendre(res, &prov, &par_vm, illisibles, sans_job.as_ref(), &taches, maintenant, c))
 }
@@ -238,9 +274,14 @@ fn rendre(res: &[Value], prov: &HashMap<String, f64>, par_vm: &HashMap<String, f
             format!("<td>—</td><td>{}</td><td>—</td><td>—</td>", gib(mm))
         };
         let id = g["vmid"].to_string();
-        let sauv = match sans_job { None => "?", Some(sj) if sj.contains(&id) => "<span class=hs>⚠ aucun job</span>", _ => "✓ job" };
+        let sauv = match sans_job {
+            _ if !c.voir("sauvegardes") => "",
+            None => "<td>?</td>",
+            Some(sj) if sj.contains(&id) => "<td><span class=hs>⚠ aucun job</span></td>",
+            _ => "<td>✓ job</td>",
+        };
         lignes_vm += &format!(
-            "<tr><td>{} {}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td>{conso}<td>{}</td><td>{}</td><td>{sauv}</td><td>{}</td></tr>",
+            "<tr><td>{} {}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td>{conso}<td>{}</td><td>{}</td>{sauv}<td>{}</td></tr>",
             g["vmid"], esc(s(g, "name")), if s(g, "type") == "lxc" { "CT" } else { "VM" }, esc(s(g, "node")),
             match s(g, "status") { "running" => "✓ allumée".into(), "stopped" => "éteinte".into(), x => esc(x) }, n(g, "maxcpu"),
             par_vm.get(&id).map_or("—".into(), |&d| gib(d)),
@@ -271,25 +312,65 @@ fn rendre(res: &[Value], prov: &HashMap<String, f64>, par_vm: &HashMap<String, f
         format!("<p class=hs>⚠ Config illisible pour {illisibles} VM/CT : disque sous-estimé (droit VM.Audit manquant ?).</p>")
     } else { String::new() };
 
-    let (tuile_sauv, sauvegardes) = sauvegardes(&invites, sans_job, taches, maintenant);
+    let (tuile_sauv, sauvegardes) = if c.voir("sauvegardes") { sauvegardes(&invites, sans_job, taches, maintenant) } else { Default::default() };
     let [cpu, _, ct, mem, _, mt] = tot;
     let tuiles = tuile("vCPU", ct, cpu, c.cpu, &format!("{ct} vCPU sur {cpu} threads"))
         + &tuile("RAM", mt, mem, c.mem, &format!("{} sur {}", gib(mt), gib(mem)))
         + &tuile("Disque", disque_tot[0], disque_tot[1], c.disk, &format!("{} sur {}", gib(disque_tot[0]), gib(disque_tot[1])))
         + &tuile_sauv;
+    let (scpu, smem, sdisk, sous) = (c.cpu, c.mem, c.disk, c.sous_util);
+    let th_sauv = if c.voir("sauvegardes") { "<th>Sauvegarde</th>" } else { "" };
+    let mut corps = String::new();
+    if c.voir("tuiles") { corps += &format!("<div class=tuiles>{tuiles}</div>"); }
+    corps += &alerte;
+    if c.voir("noeuds") { corps += &format!(r#"
+<h2>Nœuds — base</h2><div class=boite><table><tr><th>Nœud</th><th>Statut</th><th>Invités actifs</th><th>Threads</th><th>CPU réel</th>
+<th>RAM physique</th><th>RAM utilisée</th></tr>{lignes_base}</table></div>"#); }
+    if c.voir("overhead") { corps += &format!(r#"
+<h2>Overhead — alloué vs physique</h2>
+<p>« actives » = VM/CT allumées, « toutes » = y compris éteintes. Dépassement = toutes − physique (négatif = marge).
+Seuils : CPU {scpu}×, RAM {smem}× ; orange dès 80 % du seuil.</p>
+<div class=boite><table><tr><th>Nœud</th><th>vCPU actives / toutes sur threads</th><th>Ratio actives</th><th>Ratio toutes</th><th>Dépassement vCPU</th>
+<th>RAM actives / toutes sur physique</th><th>Ratio actives</th><th>Ratio toutes</th><th>Dépassement RAM</th></tr>{lignes_over}</table></div>"#); }
+    if c.voir("stockage") { corps += &format!(r#"
+<h2>Stockage — provisionné vs capacité</h2><p>Disques des VM/CT, templates compris. Seuil : {sdisk}×.</p>
+<div class=boite><table><tr><th>Stockage</th><th>Nœud</th><th>Type</th><th>Provisionné</th>
+<th>Capacité</th><th>Ratio</th><th>Dépassement</th><th>Réellement utilisé</th></tr>{lignes_s}</table></div>"#); }
+    if c.voir("vms") { corps += &format!(r#"
+<h2>VM/CT — alloué vs consommé</h2>
+<p>Triées par RAM inutilisée. Valeurs instantanées. Surdimensionnée = allumée et utilise moins de {sous} % de sa RAM
+(RAM d'une VM fiable seulement avec le pilote ballooning). Disque utilisé : connu seulement pour les CT.</p>
+<div class=boite><table><tr><th>VM/CT</th><th>Type</th><th>Nœud</th><th>Statut</th><th>vCPU</th><th>CPU utilisé (vCPU)</th>
+<th>RAM allouée</th><th>RAM utilisée</th><th>RAM inutilisée</th><th>Disque provisionné</th><th>Disque utilisé</th>{th_sauv}<th></th></tr>{lignes_vm}</table></div>"#); }
+    if c.voir("sauvegardes") { corps += &format!("\n<h2>Sauvegardes</h2>{sauvegardes}"); }
+    corps
+}
+
+// onglets des clusters ; rien s'il n'y en a qu'un
+fn nav(noms: &[String], actif: usize) -> String {
+    if noms.len() < 2 {
+        return String::new();
+    }
+    let liens: String = noms.iter().enumerate().map(|(i, nom)| format!("<a href=/{}{}>{}</a>",
+        if i > 0 { i.to_string() } else { String::new() }, if i == actif { " aria-current=page" } else { "" }, esc(nom))).collect();
+    format!("<nav aria-label=Clusters>{liens}</nav>")
+}
+
+fn page(c: &Conf, nav: &str, corps: &str) -> String {
     let sombre = "--fond:#141414;--carte:#1f1f1f;--trait:#303030;--txt:#e6e6e6;--doux:#9a9a9a;--sd:#fbb315";
     // THEME = thème par défaut ; le bouton de la page le remplace (mémorisé dans le navigateur)
     let theme = match c.theme.as_str() { "clair" => "clair", "sombre" => "sombre", _ => "auto" };
-    let (titre, css, rafraichir, (scpu, smem, sdisk, sous)) = (esc(&c.titre), &c.css, c.rafraichir, (c.cpu, c.mem, c.disk, c.sous_util));
-
+    let (titre, css, rafraichir) = (esc(&c.titre), &c.css, c.rafraichir);
     format!(r#"<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8"><meta http-equiv="refresh" content="{rafraichir}">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>{titre} — sur-provisionnement</title>
 <script>document.documentElement.dataset.theme=localStorage.theme||"{theme}"</script><style>
 :root{{--fond:#f6f6f4;--carte:#fff;--trait:#e7e7e7;--txt:#1d1d1d;--doux:#6b6b6b;--sd:#9a6700}}
 @media(prefers-color-scheme:dark){{:root[data-theme=auto]{{{sombre}}}}}:root[data-theme=sombre]{{{sombre}}}
 body{{font:14px/1.45 system-ui,sans-serif;margin:0 auto;padding:1.5rem;max-width:90rem;color:var(--txt);background:var(--fond)}}
-h1{{font-size:1.4rem;margin:0}}header{{display:flex;justify-content:space-between;align-items:center;gap:1rem}}
-button{{font:inherit;color:var(--txt);background:var(--carte);border:1px solid var(--trait);border-radius:8px;padding:.3rem .8rem;cursor:pointer}}h2{{font-size:1.05rem;margin:2rem 0 .5rem}}p,small{{color:var(--doux)}}
+h1{{font-size:1.4rem;margin:0}}header{{display:flex;align-items:center;gap:1rem;flex-wrap:wrap}}
+nav{{display:flex;gap:.3rem;flex-wrap:wrap}}nav a{{color:var(--doux);text-decoration:none;padding:.3rem .8rem;border:1px solid transparent;border-radius:8px}}
+nav a[aria-current]{{color:var(--txt);background:var(--carte);border-color:var(--trait)}}
+button{{font:inherit;color:var(--txt);background:var(--carte);border:1px solid var(--trait);border-radius:8px;padding:.3rem .8rem;cursor:pointer;margin-left:auto}}h2{{font-size:1.05rem;margin:2rem 0 .5rem}}p,small{{color:var(--doux)}}
 .tuiles{{display:grid;grid-template-columns:repeat(auto-fit,minmax(14rem,1fr));gap:1rem;margin-top:1rem}}
 .tuile{{background:var(--carte);border:1px solid var(--trait);border-radius:10px;padding:1rem}}
 .tuile span{{display:block;color:var(--doux)}}.tuile b{{font-size:2.2rem;font-weight:600}}
@@ -302,23 +383,9 @@ td[style]{{background-image:linear-gradient(90deg,var(--c) var(--p),transparent 
 td.a{{background-color:color-mix(in srgb,#dc3c3d 18%,transparent);font-weight:600}}.t td{{font-weight:600;border-top:2px solid var(--doux)}}.hs{{color:#dc3c3d}}
 .sd{{color:var(--sd)}}
 {css}</style></head><body>
-<header><h1>{titre} — sur-provisionnement</h1><button id=theme type=button aria-label="Changer de thème"></button></header><p>Total cluster, VM/CT allumées et éteintes (hors templates). Rafraîchi toutes les {rafraichir} s.</p>
-<div class=tuiles>{tuiles}</div>{alerte}
-<h2>Nœuds — base</h2><div class=boite><table><tr><th>Nœud</th><th>Statut</th><th>Invités actifs</th><th>Threads</th><th>CPU réel</th>
-<th>RAM physique</th><th>RAM utilisée</th></tr>{lignes_base}</table></div>
-<h2>Overhead — alloué vs physique</h2>
-<p>« actives » = VM/CT allumées, « toutes » = y compris éteintes. Dépassement = toutes − physique (négatif = marge).
-Seuils : CPU {scpu}×, RAM {smem}×, disque {sdisk}× ; orange dès 80 % du seuil.</p>
-<div class=boite><table><tr><th>Nœud</th><th>vCPU actives / toutes sur threads</th><th>Ratio actives</th><th>Ratio toutes</th><th>Dépassement vCPU</th>
-<th>RAM actives / toutes sur physique</th><th>Ratio actives</th><th>Ratio toutes</th><th>Dépassement RAM</th></tr>{lignes_over}</table></div>
-<div class=boite><table><tr><th>Stockage (disques VM/CT)</th><th>Nœud</th><th>Type</th><th>Provisionné</th>
-<th>Capacité</th><th>Ratio</th><th>Dépassement</th><th>Réellement utilisé</th></tr>{lignes_s}</table></div>
-<h2>VM/CT — alloué vs consommé</h2>
-<p>Triées par RAM inutilisée. Valeurs instantanées. Surdimensionnée = allumée et utilise moins de {sous} % de sa RAM
-(RAM d'une VM fiable seulement avec le pilote ballooning). Disque utilisé : connu seulement pour les CT.</p>
-<div class=boite><table><tr><th>VM/CT</th><th>Type</th><th>Nœud</th><th>Statut</th><th>vCPU</th><th>CPU utilisé (vCPU)</th>
-<th>RAM allouée</th><th>RAM utilisée</th><th>RAM inutilisée</th><th>Disque provisionné</th><th>Disque utilisé</th><th>Sauvegarde</th><th></th></tr>{lignes_vm}</table></div>
-<h2>Sauvegardes</h2>{sauvegardes}
+<header><h1>{titre} — sur-provisionnement</h1>{nav}<button id=theme type=button aria-label="Changer de thème"></button></header>
+<p>VM/CT allumées et éteintes, hors templates. Rafraîchi toutes les {rafraichir} s.</p>
+{corps}
 <script>
 const r=document.documentElement,b=document.getElementById("theme"),nom={{auto:"Thème : auto",clair:"Thème : clair",sombre:"Thème : sombre"}};
 const maj=()=>b.textContent=nom[r.dataset.theme]||nom.auto;
@@ -327,46 +394,60 @@ b.onclick=()=>{{r.dataset.theme=localStorage.theme={{auto:"clair",clair:"sombre"
 </body></html>"#)
 }
 
-fn main() {
-    let (Ok(host), Ok(token)) = (env::var("PVE_HOST"), env::var("PVE_TOKEN")) else {
-        eprintln!("{USAGE}");
-        std::process::exit(1);
-    };
+type Api = Box<dyn Fn(&str) -> Result<Value, String>>;
+
+fn client(p: Pve) -> (String, Api) {
     let mut tls = TlsConfig::builder();
-    if let Ok(chemin) = env::var("PVE_CA") {
-        let pem = std::fs::read(&chemin).expect("PVE_CA illisible");
-        tls = tls.root_certs(RootCerts::new_with_certs(&[Certificate::from_pem(&pem).expect("PVE_CA invalide")]));
+    if let Some(chemin) = &p.ca {
+        let pem = std::fs::read(chemin).unwrap_or_else(|e| panic!("{} : CA {chemin} illisible : {e}", p.nom));
+        tls = tls.root_certs(RootCerts::new_with_certs(&[Certificate::from_pem(&pem).unwrap_or_else(|e| panic!("{} : CA invalide : {e}", p.nom))]));
     }
-    if env::var("PVE_INSECURE").as_deref() == Ok("1") {
+    if p.insecure {
         tls = tls.disable_verification(true);
     }
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .tls_config(tls.build()).timeout_global(Some(Duration::from_secs(15))).build().into();
-    let api = |chemin: &str| -> Result<Value, String> {
+    let (host, auth) = (p.host, format!("PVEAPIToken={}", p.token));
+    (p.nom, Box::new(move |chemin: &str| {
         let mut r = agent.get(&format!("https://{host}/api2/json{chemin}"))
-            .header("Authorization", &format!("PVEAPIToken={token}")).call().map_err(|e| e.to_string())?;
+            .header("Authorization", &auth).call().map_err(|e| e.to_string())?;
         let v: Value = r.body_mut().read_json().map_err(|e| e.to_string())?;
         Ok(v["data"].clone())
-    };
+    }))
+}
 
+// "GET /2 HTTP/1.1…" → Some(2) ; "/" → premier cluster ; hors liste → None
+fn route(req: &[u8], nb: usize) -> Option<usize> {
+    let chemin = std::str::from_utf8(req).ok()?.strip_prefix("GET /")?.split(' ').next()?;
+    if chemin.is_empty() { Some(0) } else { chemin.parse().ok().filter(|&i| i < nb) }
+}
+
+fn main() {
     // variable vide = non définie (pratique dans un fichier .env)
-    let conf = Conf::lire(|k| env::var(k).ok().filter(|v| !v.is_empty()));
+    let var = |k: &str| env::var(k).ok().filter(|v| !v.is_empty());
+    let pves = lire_pve(var);
+    if pves.is_empty() {
+        eprintln!("{USAGE}");
+        std::process::exit(1);
+    }
+    let conf = Conf::lire(var);
+    let (noms, apis): (Vec<String>, Vec<Api>) = pves.into_iter().map(client).unzip();
     // local par défaut : la page montre l'inventaire sans mot de passe
-    let adresse = env::var("ECOUTE").unwrap_or("127.0.0.1:8080".into());
+    let adresse = var("ECOUTE").unwrap_or("127.0.0.1:8080".into());
     let ecoute = TcpListener::bind(&adresse).unwrap_or_else(|e| panic!("écoute sur {adresse} : {e}"));
-    println!("Panel sur http://{adresse}");
+    println!("Panel sur http://{adresse} ({})", noms.join(", "));
     for mut c in ecoute.incoming().flatten() {
         let _ = c.set_read_timeout(Some(Duration::from_secs(2)));
         // shortcut: lit seulement le début de la requête, suffit pour un GET de navigateur
         let mut buf = [0u8; 1024];
         let lu = c.read(&mut buf).unwrap_or(0);
-        let (code, corps) = if !buf[..lu].starts_with(b"GET / ") {
-            ("404 Not Found", String::new())
-        } else {
-            match collecter(&api, &conf) {
-                Ok(page) => ("200 OK", page),
-                Err(e) => ("502 Bad Gateway", format!("<!DOCTYPE html><meta charset=utf-8><h1>Erreur API Proxmox</h1><pre>{}</pre>", esc(&e))),
-            }
+        let (code, corps) = match route(&buf[..lu], apis.len()) {
+            None => ("404 Not Found", String::new()),
+            Some(i) => match collecter(&*apis[i], &conf) {
+                Ok(corps) => ("200 OK", page(&conf, &nav(&noms, i), &corps)),
+                Err(e) => ("502 Bad Gateway", page(&conf, &nav(&noms, i),
+                    &format!("<p class=hs>⚠ API Proxmox injoignable ({}) :</p><pre>{}</pre>", esc(&noms[i]), esc(&e)))),
+            },
         };
         let _ = write!(c, "HTTP/1.1 {code}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{corps}", corps.len());
     }
@@ -409,8 +490,9 @@ mod tests {
             })
         };
         let defaut = Conf::lire(|_| None);
-        let page = collecter(&api, &defaut).unwrap();
+        let page = page(&defaut, &nav(&["pve1".into(), "labo".into()], 0), &collecter(&api, &defaut).unwrap());
         if let Ok(f) = env::var("APERCU") { std::fs::write(f, &page).unwrap(); }
+        assert!(page.contains("<a href=/ aria-current=page>pve1</a><a href=/1>labo</a>"));
         assert_eq!(appels.borrow().len(), 6); // resources + 3 configs + 2 sauvegardes
         assert!(page.contains("16 / 40 sur 8"));
         for r in ["2.00×", "5.00×", "0.75×", "1.25×", "1.20×", "0.20×"] { assert!(page.contains(r), "{r}"); }
@@ -448,10 +530,35 @@ mod tests {
 
         let perso = Conf::lire(|k| match k { "TITRE" => Some("Labo <1>".into()), "THEME" => Some("sombre".into()),
             "SEUIL_CPU" => Some("6".into()), "RAFRAICHIR" => Some("30".into()), _ => None });
-        let page = collecter(&api, &perso).unwrap();
+        let page = super::page(&perso, "", &collecter(&api, &perso).unwrap());
         assert!(page.contains("<h1>Labo &lt;1&gt; — sur-provisionnement") && page.contains("content=\"30\""));
         assert!(page.contains("localStorage.theme||\"sombre\""), "thème sombre par défaut");
         assert!(page.contains("CPU 6×") && page.matches("<td class=a").count() == 2, "5× passe sous le seuil 6×");
+
+        // MASQUER : sections absentes et appels API économisés
+        appels.borrow_mut().clear();
+        let peu = Conf::lire(|k| (k == "MASQUER").then(|| " tuiles,stockage, vms,sauvegardes".into()));
+        let corps = collecter(&api, &peu).unwrap();
+        assert_eq!(*appels.borrow(), ["/cluster/resources"]);
+        assert!(corps.contains("Nœuds — base") && corps.contains("Overhead"));
+        for absent in ["tuile", "Stockage", "VM/CT —", "Sauvegarde"] { assert!(!corps.contains(absent), "{absent}"); }
+        let sans_sauv = Conf::lire(|k| (k == "MASQUER").then(|| "sauvegardes".into()));
+        let corps = collecter(&api, &sans_sauv).unwrap();
+        assert!(corps.contains("VM/CT —") && !corps.contains("Sauvegarde") && !corps.contains("job"));
+    }
+
+    #[test]
+    fn clusters() {
+        let env = HashMap::from([("PVE_HOST", "a.lan:8006"), ("PVE_TOKEN", "t0"), ("PVE2_HOST", "b.lan"), ("PVE2_TOKEN", "t2"),
+            ("PVE2_NOM", "Labo"), ("PVE2_CA", "/certs/b.pem"), ("PVE2_INSECURE", "1")]);
+        let p = lire_pve(|k| env.get(k).map(|v| v.to_string()));
+        assert_eq!(p.iter().map(|p| (p.nom.as_str(), p.host.as_str(), p.token.as_str())).collect::<Vec<_>>(),
+            [("a.lan", "a.lan:8006", "t0"), ("Labo", "b.lan", "t2")]);
+        assert!(p[0].ca.is_none() && !p[0].insecure && p[1].ca.as_deref() == Some("/certs/b.pem") && p[1].insecure);
+        assert!(std::panic::catch_unwind(|| lire_pve(|k| (k == "PVE3_HOST").then(|| "c".into()))).is_err(), "token manquant");
+        assert!(std::panic::catch_unwind(|| Conf::lire(|k| (k == "MASQUER").then(|| "vm".into()))).is_err(), "section inconnue");
+        assert_eq!([b"GET / HTTP/1.1".as_slice(), b"GET /1 HTTP/1.1", b"GET /2 HTTP/1.1", b"GET /favicon.ico HTTP/1.1", b"POST / "]
+            .map(|r| route(r, 2)), [Some(0), Some(1), None, None, None]);
     }
 
     #[test]

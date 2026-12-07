@@ -3,7 +3,7 @@
 - `index.html` : galerie
 - `audio/ambiances.html` : mélangeur d'ambiances sonores (pluie, océan, feu…), sons synthétisés en direct
 - `jeux/` : un fichier autonome par jeu — billes, tranche, bulles, sable, mandala, dominos, lavage, gelée, marbre
-- `outils/proxmox-panel/` : panel Proxmox en lecture seule (sur-provisionnement CPU/RAM/disque, VM surdimensionnées, sauvegardes), binaire Rust ~2 Mo, token à droits minimaux. Docker compose, module NixOS ou binaire : voir son README.
+- `outils/proxmox-panel/` : panel Proxmox en lecture seule (sur-provisionnement CPU/RAM/disque, VM surdimensionnées, sauvegardes), un ou plusieurs clusters, binaire Rust ~2 Mo, token à droits minimaux. Docker compose, module NixOS ou binaire : voir son README.
 
 Ouvrir `index.html` dans un navigateur suffit, aucun build.
 

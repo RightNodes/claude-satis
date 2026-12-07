@@ -1,16 +1,15 @@
+# cp .env.exemple .env && chmod 600 .env ; mkdir certs ; scp root@pve:/etc/pve/pve-root-ca.pem certs/pve.pem
 # docker compose up -d --build   puis http://127.0.0.1:8080
 services:
   proxmox-panel:
     build: .
+    image: proxmox-panel
     restart: unless-stopped
-    env_file: proxmox-panel.env  # PVE_HOST, PVE_TOKEN et options (voir proxmox-panel.env.exemple)
-    environment:
-      PVE_CA: /ca.pem
+    env_file: .env
     volumes:
-      - ./pve-root-ca.pem:/ca.pem:ro  # copie de /etc/pve/pve-root-ca.pem
-      # - ./perso.css:/perso.css:ro   # avec CSS=/perso.css dans le .env
+      - ./certs:/certs:ro  # CA des clusters (+ CSS perso éventuel)
     ports:
-      - "127.0.0.1:8080:8080"  # local seulement : la page n'a pas de mot de passe
+      - "${PORT:-127.0.0.1:8080}:8080"  # local par défaut : la page n'a pas de mot de passe
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
